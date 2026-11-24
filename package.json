@@ -1,0 +1,22 @@
+{
+  "name": "opencode-agy-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode v2 provider that runs the local Antigravity (agy) CLI",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test test/unit.test.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.1"
+  },
+  "devDependencies": {
+    "@ai-sdk/provider": "3.0.8",
+    "@types/node": "^25.0.3",
+    "typescript": "^5.9.3"
+  }
+}
