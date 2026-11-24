@@ -7,11 +7,14 @@
  */
 
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
+import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
 import { classifyAgyFailure } from "./agy.js"
-import { hostContext, type SystemPartLike } from "./host.js"
+import { cleanupAgentFiles, hostContext, type SystemPartLike } from "./host.js"
+import { AgyToolGateway } from "./gateway.js"
+import { ensureMcpServer } from "./gemini.js"
 import { AgyLanguageModel, KIND_HEADER, SESSION_HEADER } from "./language-model.js"
 import { discoverModels, FALLBACK_MODELS, groupModels, type AgyModel, type RawModel } from "./models.js"
-import { makeTitle } from "./prompt.js"
 import { AgyRunner } from "./session-manager.js"
 import { readSettings, INTEGRATION_ID, PACKAGE, PROVIDER_ID } from "./settings.js"
 import { SessionStore, type StorageLike } from "./state.js"
@@ -77,7 +80,6 @@ export default Plugin.define({
     const providerID = Provider.ID.make(PROVIDER_ID)
     const integrationID = Integration.ID.make(INTEGRATION_ID)
     const store = new SessionStore(ctx.storage as unknown as StorageLike)
-    const runner = new AgyRunner(ctx, store, () => readSettings(ctx))
 
     // Prefer a cached catalog so the model picker is populated immediately;
     // refresh in the background when it is stale.
@@ -133,6 +135,36 @@ export default Plugin.define({
       }
     })
 
+    const settings = await readSettings(ctx)
+    const clientPath = fileURLToPath(new URL("./mcp-client.mjs", import.meta.url))
+    const gateway = new AgyToolGateway()
+    let bridge = false
+    if (settings.bridge) {
+      const runtime = spawnSync(settings.nodeBinary, ["--version"], { timeout: 5000, windowsHide: true })
+      if (runtime.error || runtime.status !== 0) {
+        console.error(
+          `[agy-agent] OpenCode tool bridge disabled: ${settings.nodeBinary} is not runnable. ` +
+            "Install Node.js or set nodeBinary.",
+        )
+      } else {
+        try {
+          await gateway.start()
+          const mcp = await ensureMcpServer({ clientPath, command: settings.nodeBinary })
+          bridge = gateway.available && mcp.ok
+          if (!mcp.ok) {
+            console.error("[agy-agent] OpenCode tool bridge disabled:", mcp.error)
+          }
+        } catch (error) {
+          console.error(
+            "[agy-agent] OpenCode tool bridge disabled:",
+            error instanceof Error ? error.message : error,
+          )
+        }
+      }
+    }
+    const runner = new AgyRunner(ctx, store, () => readSettings(ctx), gateway, bridge)
+    void cleanupAgentFiles().catch(() => {})
+
     await ctx.aisdk.hook(
       "sdk",
       (event) => {
@@ -149,6 +181,8 @@ export default Plugin.define({
         if (event.model.providerID !== PROVIDER_ID) return
         event.language = new AgyLanguageModel(event.model.modelID, {
           run: (request) => runner.run(request),
+          bridge,
+          defaultDirectory: ctx.location.directory,
         })
       },
       { providerID: PROVIDER_ID },
@@ -166,6 +200,9 @@ export default Plugin.define({
     const applyHost = async (event: HostEvent) => {
       const host = await hostContext(ctx, event.sessionID, event.agent, event.system)
       event.options.agyHost = host.block
+      event.options.agyRole = host.role
+      event.options.agyInstructions = host.instructions
+      event.options.agyPlan = host.plan
       event.options.agyDirectory = host.directory
       event.options.agyAgentID = event.agent
       event.options.agySessionID = event.sessionID
@@ -174,16 +211,9 @@ export default Plugin.define({
     await ctx.session.hook("generate", applyHost, { providerID: PROVIDER_ID })
     await ctx.session.hook("compaction", applyHost, { providerID: PROVIDER_ID })
 
-    // Titles are cheap and local; using agy for them would add a 20s process
-    // to every new chat and consume a quota turn.
-    await ctx.session.hook(
-      "title",
-      (event) => {
-        const title = makeTitle(event.messages)
-        if (title) event.result = title
-      },
-      { providerID: PROVIDER_ID },
-    )
+    // Titles are deliberately not intercepted: OpenCode's title agent uses the
+    // normal model path, exactly as it does for Claude Agent. The title prompt
+    // is handled by the one-shot branch in AgyRunner.runOnce.
 
     // agy retries API failures itself. Replaying the whole OpenCode turn would
     // send the same user message to agy twice.
@@ -194,13 +224,6 @@ export default Plugin.define({
       },
       { providerID: PROVIDER_ID },
     )
-
-    const binaryFromOptions = (): string => {
-      const options = ctx.options as Record<string, unknown>
-      return typeof options.binary === "string" && options.binary.trim()
-        ? options.binary
-        : process.env.AGY_BIN || "agy"
-    }
 
     const refresh = async (): Promise<void> => {
       const settings = await readSettings(ctx)
@@ -286,6 +309,11 @@ export default Plugin.define({
       clearInterval(reapTimer)
       await subscription.catch(() => {})
       await runner.stopAll()
+      // Keep the global MCP entry: multiple OpenCode servers share it, and
+      // removing it from one server would break another's warm sessions. The
+      // client returns an empty tool list when agy was not launched by us.
+      await gateway.close()
+      await cleanupAgentFiles()
     }
   },
 })

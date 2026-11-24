@@ -16,6 +16,10 @@ export interface AgySettings {
   idleMinutes: number
   timeoutMinutes: number
   includeHost: boolean
+  /** Use the OpenCode MCP tool bridge and disposable custom agent files. */
+  bridge: boolean
+  /** Runtime used to launch the tiny MCP client (default: node). */
+  nodeBinary: string
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -65,7 +69,7 @@ export async function readSettings(ctx: Plugin.Context): Promise<AgySettings> {
     agySettings: Object.keys(agySettings).length > 0 ? agySettings : undefined,
     idleMinutes: positive(
       merged.idleMinutes ?? process.env.AGY_AGENT_IDLE_MINUTES,
-      10,
+      5,
       180,
     ),
     timeoutMinutes: positive(
@@ -74,5 +78,10 @@ export async function readSettings(ctx: Plugin.Context): Promise<AgySettings> {
       240,
     ),
     includeHost: merged.includeHost !== false,
+    bridge: merged.bridge !== false,
+    nodeBinary:
+      typeof merged.nodeBinary === "string" && merged.nodeBinary.trim()
+        ? merged.nodeBinary
+        : process.env.AGY_AGENT_NODE || "node",
   }
 }

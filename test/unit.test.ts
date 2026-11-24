@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { agyArgs, classifyAgyFailure, userMessage } from "../src/agy.ts"
 import { instructionsFromSystem } from "../src/host.ts"
 import { FALLBACK_MODELS, groupModels } from "../src/models.ts"
-import { checkpoint, isPrefix, makeTitle } from "../src/prompt.ts"
+import { checkpoint, isPrefix } from "../src/prompt.ts"
 
 describe("model catalog", () => {
   test("groups effort slugs into variants", () => {
@@ -87,13 +87,6 @@ describe("prompt helpers", () => {
     expect(isPrefix(["a"], ["a", "b"])).toBe(true)
     expect(isPrefix(["a", "b"], ["a"])).toBe(false)
     expect(isPrefix(["a"], ["b"])).toBe(false)
-  })
-
-  test("titles are local, short, and markdown-free", () => {
-    const title = makeTitle([
-      { role: "user", content: [{ type: "text", text: "## Fix the **login** flow\n\nIt fails on Safari." }] },
-    ])
-    expect(title).toBe("Fix the login flow It fails on Safari.")
   })
 
   test("checkpoint keeps recent transcript and truncates", () => {

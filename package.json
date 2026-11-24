@@ -9,7 +9,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test test/unit.test.ts"
+    "test": "bun test"
   },
   "dependencies": {
     "@opencode/plugin": "2.4.1"
@@ -18,5 +18,12 @@
     "@ai-sdk/provider": "3.0.8",
     "@types/node": "^25.0.3",
     "typescript": "^5.9.3"
-  }
+  },
+  "files": [
+    "src",
+    "README.md",
+    "PARITY.md",
+    "LICENSE"
+  ],
+  "license": "MIT"
 }

@@ -11,6 +11,8 @@ export interface ConversationState {
   users: string[]
   /** Cumulative usage reported by the last result. */
   lastUsage?: AgyUsage
+  /** The last turn ended at a tool boundary; resume with a fresh transcript. */
+  interrupted?: boolean
   updatedAt: number
 }
 
@@ -111,6 +113,7 @@ function isState(value: unknown): value is ConversationState {
     typeof record.directory === "string" &&
     Array.isArray(record.users) &&
     record.users.every((item) => typeof item === "string") &&
+    (record.interrupted === undefined || typeof record.interrupted === "boolean") &&
     typeof record.updatedAt === "number"
   )
 }

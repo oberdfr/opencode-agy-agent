@@ -194,33 +194,3 @@ export function flattenPrompt(prompt: LanguageModelV3Prompt, maxChars = 200_000)
   const text = blocks.join("\n\n")
   return text.length > maxChars ? text.slice(0, maxChars) + "\n\n[truncated]" : text
 }
-
-function requestMessages(messages: unknown): LooseMessage[] {
-  if (!Array.isArray(messages)) return []
-  return messages as LooseMessage[]
-}
-
-/** A fast local title, so using agy does not add a 20s process for every new chat. */
-export function makeTitle(messages: unknown): string | undefined {
-  const list = requestMessages(messages)
-  const users = list.filter((message) => message.role === "user")
-  for (let index = users.length - 1; index >= 0; index--) {
-    const texts: string[] = []
-    for (const part of parts(users[index]?.content)) {
-      if (part.type === "text") {
-        const text = textOf(part).trim()
-        if (text) texts.push(text)
-      }
-    }
-    const raw = texts.join(" ").replace(/```[\s\S]*?```/g, " ")
-    const clean = raw
-      .replace(/<[^>]+>/g, " ")
-      .replace(/[#*_`>\[\]()|]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-    if (!clean) continue
-    const short = clean.length > 70 ? clean.slice(0, 67).trimEnd() + "..." : clean
-    return short.charAt(0).toUpperCase() + short.slice(1)
-  }
-  return undefined
-}

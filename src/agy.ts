@@ -2,9 +2,14 @@
  * Thin stdio client for the real `agy` binary.
  *
  * All inference happens inside the user's Antigravity CLI process: this module
- * only spawns `agy`, writes one stream-json user message, and parses the NDJSON
+ * only spawns `agy`, writes stream-json user messages, and parses the NDJSON
  * events it emits. It never talks to Antigravity's HTTP API and never reads or
  * rewrites credentials.
+ *
+ * A turn can span several OpenCode model steps. `begin` writes a user message;
+ * `readStep` reads until agy finishes or until the MCP bridge parks the turn;
+ * the next `readStep` continues the same agy turn after OpenCode returns a tool
+ * result. This mirrors the Claude Agent SDK session lifecycle.
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
@@ -78,6 +83,8 @@ export interface AgyLaunch {
   conversation?: string
   /** Passed as `--settings`. Never contains credentials. */
   settings?: Record<string, unknown>
+  /** Extra environment for agy (and therefore its MCP client children). */
+  env?: Record<string, string>
 }
 
 export interface AgyTurnOptions {
@@ -187,31 +194,31 @@ export function classifyAgyFailure(message: string): AgyError {
   return new AgyError("agy.failure", "Antigravity CLI failed to run.", message)
 }
 
-interface ActiveTurn {
-  readonly resolve: (result: AgyResult) => void
-  readonly reject: (error: Error) => void
-  readonly onEvent?: (event: AgyEvent) => void
-  readonly startedAt: number
+interface Turn {
+  readonly events: AgyEvent[]
+  wake?: () => void
+  result?: AgyResult
+  error?: Error
+  parked: boolean
+  onEvent?: (event: AgyEvent) => void
   timer?: ReturnType<typeof setTimeout>
-  abort?: () => void
-  settled: boolean
 }
 
 /**
- * A single long-lived `agy --input-format stream-json` process. One turn is
- * written at a time; the process (and therefore agy's warm conversation) is
- * reused across turns until it is stopped or dies.
+ * A single long-lived `agy --input-format stream-json` process. A turn can be
+ * read in several steps; the process is reused until it is stopped or dies.
  */
 export class AgyProcess {
   readonly launch: AgyLaunch
   private child?: ChildProcessWithoutNullStreams
   private reader?: Interface
-  private active?: ActiveTurn
+  private active?: Turn
   private exiting = false
   private stderr = ""
   private lastError?: Error
   private closed?: Promise<void>
   private resolveClosed?: () => void
+  private stepUsageValue?: AgyUsage
   conversationID?: string
 
   constructor(launch: AgyLaunch) {
@@ -230,12 +237,25 @@ export class AgyProcess {
     return this.conversationID !== undefined
   }
 
+  get parked(): boolean {
+    return this.active?.parked === true && this.active.result === undefined
+  }
+
+  get busy(): boolean {
+    return this.active !== undefined && this.active.result === undefined && this.active.error === undefined
+  }
+
+  /** Usage of the most recent agy response in this turn, if it reported any. */
+  get stepUsage(): AgyUsage | undefined {
+    return this.stepUsageValue
+  }
+
   private start(): void {
     if (this.child) return
     const binary = this.launch.binary || process.env.AGY_BIN || "agy"
     const child = spawn(binary, agyArgs(this.launch), {
       cwd: this.launch.cwd,
-      env: { ...process.env },
+      env: { ...process.env, ...this.launch.env },
       stdio: ["pipe", "pipe", "pipe"],
     })
     this.child = child
@@ -248,7 +268,9 @@ export class AgyProcess {
 
     child.stdin.on("error", (error) => {
       // EPIPE is expected when a turn is aborted and the process is closing.
-      if ((error as NodeJS.ErrnoException).code !== "EPIPE") this.fail(new AgyError("agy.stdin", error.message))
+      if ((error as NodeJS.ErrnoException).code !== "EPIPE") {
+        this.failTurn(new AgyError("agy.stdin", error.message))
+      }
     })
     child.stdout.setEncoding("utf8")
     this.reader = createInterface({ input: child.stdout })
@@ -263,7 +285,8 @@ export class AgyProcess {
         code === "ENOENT"
           ? `Antigravity CLI was not found (${binary}). Install it, or set AGY_BIN to its path.`
           : `Could not start Antigravity CLI: ${error.message}`
-      this.fail(new AgyError(code === "ENOENT" ? "agy.missing" : "agy.spawn", message))
+      this.lastError = new AgyError(code === "ENOENT" ? "agy.missing" : "agy.spawn", message)
+      this.failTurn(this.lastError)
     })
     child.on("close", (code, signal) => {
       this.exiting = true
@@ -279,7 +302,8 @@ export class AgyProcess {
         `Antigravity CLI exited before finishing the turn${code === null ? "" : ` (exit ${code})`}.`,
         detail || undefined,
       )
-      if (this.active) this.fail(this.lastError)
+      // A result that was already received is not an exit failure.
+      if (this.active && this.active.result === undefined) this.failTurn(this.lastError)
     })
   }
 
@@ -288,97 +312,147 @@ export class AgyProcess {
     if (!event) return
     if (event.event === "init") {
       this.conversationID = event.conversation_id
-      this.active?.onEvent?.(event)
-      return
     }
-    const active = this.active
-    if (!active) return
+    if (event.event === "result" && event.result.conversation_id) {
+      this.conversationID = event.result.conversation_id
+    }
+    if (event.event === "step_update" && event.step_update.usage) {
+      this.stepUsageValue = event.step_update.usage
+    }
+    const turn = this.active
+    if (!turn) return
+    turn.events.push(event)
     if (event.event === "result") {
-      if (event.result.conversation_id) this.conversationID = event.result.conversation_id
-      active.onEvent?.(event)
-      this.settle(active, event.result)
-      return
+      turn.result = event.result
+      this.clearTurnTimers(turn)
     }
-    active.onEvent?.(event)
+    turn.wake?.()
+    turn.wake = undefined
   }
 
-  private settle(active: ActiveTurn, result: AgyResult): void {
-    if (active.settled) return
-    active.settled = true
-    if (active.timer) clearTimeout(active.timer)
-    active.abort?.()
-    if (this.active === active) this.active = undefined
-    active.resolve(result)
+  private clearTurnTimers(turn: Turn): void {
+    if (turn.timer) clearTimeout(turn.timer)
+    turn.timer = undefined
   }
 
-  private fail(error: Error): void {
+  private failTurn(error: Error): void {
+    const turn = this.active
+    if (!turn || turn.result !== undefined || turn.error !== undefined) return
     this.lastError = error
-    const active = this.active
-    if (!active) return
-    if (active.settled) return
-    active.settled = true
-    if (active.timer) clearTimeout(active.timer)
-    active.abort?.()
-    if (this.active === active) this.active = undefined
-    active.reject(error)
+    turn.error = error
+    this.clearTurnTimers(turn)
+    turn.wake?.()
+    turn.wake = undefined
   }
 
   /**
-   * Run one turn. The caller must serialize calls: agy accepts one user message
-   * at a time and emits exactly one `result` event for it.
+   * Start a new agy turn with a user message. The caller must wait for the
+   * previous turn's `readStep` to finish before calling this again.
    */
-  turn(text: string, options: AgyTurnOptions = {}): Promise<AgyResult> {
-    if (this.active) return Promise.reject(new AgyError("agy.busy", "Antigravity CLI is already running a turn."))
+  begin(text: string, options: AgyTurnOptions = {}): void {
+    if (this.busy) throw new AgyError("agy.busy", "Antigravity CLI is already running a turn.")
     this.start()
     const child = this.child
-    if (!child) return Promise.reject(new AgyError("agy.spawn", "Antigravity CLI did not start."))
+    if (!child) throw new AgyError("agy.spawn", "Antigravity CLI did not start.")
+    const turn: Turn = { events: [], parked: false, onEvent: options.onEvent }
+    this.active = turn
+    this.stepUsageValue = undefined
 
-    return new Promise<AgyResult>((resolve, reject) => {
-      const turn: ActiveTurn = {
-        resolve,
-        reject,
-        onEvent: options.onEvent,
-        startedAt: Date.now(),
-        settled: false,
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      turn.timer = setTimeout(() => {
+        this.failTurn(
+          new AgyError(
+            "agy.timeout",
+            `Antigravity CLI did not finish within ${Math.round(options.timeoutMs! / 1000)} seconds.`,
+          ),
+        )
+        this.stop().catch(() => {})
+      }, options.timeoutMs)
+      turn.timer.unref?.()
+    }
+    try {
+      child.stdin.write(userMessage(text))
+    } catch (error) {
+      this.failTurn(new AgyError("agy.stdin", error instanceof Error ? error.message : String(error)))
+    }
+  }
+
+  /**
+   * Read one OpenCode model step: text and tool events until agy finishes the
+   * turn (`result`) or the MCP bridge parks it (`"tools"`).
+   */
+  async readStep(options: AgyTurnOptions = {}): Promise<"tools" | AgyResult> {
+    const turn = this.active
+    if (!turn) throw new AgyError("agy.no-turn", "No Antigravity CLI turn is running.")
+    turn.onEvent = options.onEvent
+    let detach: (() => void) | undefined
+    if (options.signal) {
+      const abort = () => {
+        if (turn.result !== undefined || turn.error !== undefined) return
+        this.failTurn(new AgyError("agy.aborted", "Antigravity CLI turn was cancelled."))
+        this.stop().catch(() => {})
       }
-      this.active = turn
-      if (options.signal) {
-        const abort = () => {
-          if (turn.settled) return
-          this.fail(new AgyError("agy.aborted", "Antigravity CLI turn was cancelled."))
-          this.stop().catch(() => {})
-        }
-        if (options.signal.aborted) {
-          abort()
-          return
-        }
+      if (options.signal.aborted) {
+        abort()
+      } else {
         options.signal.addEventListener("abort", abort, { once: true })
-        turn.abort = () => options.signal?.removeEventListener("abort", abort)
+        detach = () => options.signal?.removeEventListener("abort", abort)
       }
-      if (options.timeoutMs && options.timeoutMs > 0) {
-        turn.timer = setTimeout(() => {
-          this.fail(
-            new AgyError(
-              "agy.timeout",
-              `Antigravity CLI did not finish within ${Math.round(options.timeoutMs! / 1000)} seconds.`,
-            ),
-          )
-          this.stop().catch(() => {})
-        }, options.timeoutMs)
-        turn.timer.unref?.()
+    }
+    try {
+      for (;;) {
+        if (turn.error) throw turn.error
+        if (turn.parked) return "tools"
+        if (turn.result) {
+          if (this.active === turn) this.active = undefined
+          return turn.result
+        }
+        const event = turn.events.shift()
+        if (event) {
+          turn.onEvent?.(event)
+          if (event.event === "result") {
+            if (this.active === turn) this.active = undefined
+            return event.result
+          }
+          continue
+        }
+        await new Promise<void>((resolve) => {
+          turn.wake = resolve
+        })
       }
-      try {
-        child.stdin.write(userMessage(text))
-      } catch (error) {
-        this.fail(new AgyError("agy.stdin", error instanceof Error ? error.message : String(error)))
-      }
-    })
+    } finally {
+      detach?.()
+    }
+  }
+
+  /** Park a turn while an OpenCode tool call is in flight. */
+  park(): void {
+    const turn = this.active
+    if (!turn || turn.result !== undefined || turn.error !== undefined) return
+    turn.parked = true
+    turn.wake?.()
+    turn.wake = undefined
+  }
+
+  /** Continue a parked turn after OpenCode released its tool results. */
+  resume(): void {
+    if (this.active) this.active.parked = false
+  }
+
+  /** Run one complete turn without the MCP bridge (one-shot requests). */
+  async turn(text: string, options: AgyTurnOptions = {}): Promise<AgyResult> {
+    this.begin(text, options)
+    const outcome = await this.readStep(options)
+    if (outcome === "tools") {
+      throw new AgyError("agy.tools", "Antigravity requested a tool without an OpenCode tool bridge.")
+    }
+    return outcome
   }
 
   /** Ask the CLI to finish, then force it down if it does not. */
   async stop(): Promise<void> {
-    if (this.active) {
-      this.fail(new AgyError("agy.stopped", "Antigravity CLI was stopped before the turn finished."))
+    if (this.active && this.active.result === undefined) {
+      this.failTurn(new AgyError("agy.stopped", "Antigravity CLI was stopped before the turn finished."))
     }
     const child = this.child
     if (!child) return

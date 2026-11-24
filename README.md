@@ -1,17 +1,24 @@
 # opencode-agy-agent
 
-Use Google Antigravity's `agy` CLI as a first-class model provider in OpenCode v2 and OpenChamber.
+Use Google Antigravity's `agy` CLI as a first-class model provider in OpenCode v2 and OpenChamber — with OpenCode's own tools, permissions, skills, and agent prompts, matching the built-in Claude Agent provider.
 
-This plugin **spawns the real `agy` binary** and relays its `stream-json` output. It does not proxy, wrap, or impersonate Antigravity's HTTP API, does not read or rewrite OAuth tokens, and does not need an API key. Inference, login, tools, and permissions all stay inside the user's Antigravity CLI, just as the built-in Claude Agent provider keeps them inside `claude`.
+This plugin **spawns the real `agy` binary** and relays its `stream-json` output. It does not proxy, wrap, or impersonate Antigravity's HTTP API, does not read or rewrite OAuth tokens, and does not need an API key. Inference, login, and plan access stay inside the user's Antigravity CLI.
 
 ```
 OpenCode / OpenChamber
-        │  model request
+        │  model request (prompt, tools, agent role, instructions)
         ▼
-opencode-agy-agent  ──stdio stream-json──▶  agy (your login, your plan)
-        │  text + provider-executed tool parts
-        ▼
-OpenCode session history
+opencode-agy-agent
+        │  stream-json                     MCP stdio
+        ├──────────────▶ agy ◀──────────── mcp-client.mjs
+        │                 │                      │
+        │                 └── call_mcp_tool ─────┘
+        │                                        │ localhost HTTP (random token)
+        │                                        ▼
+        │                              OpenCode tool gateway
+        │                                        │
+        └────────── normal OpenCode tool call ───┘
+                    (OpenCode executes it, permissions included)
 ```
 
 ## Requirements
@@ -25,6 +32,8 @@ OpenCode session history
   ```
 
   If `agy models` fails, run `agy` once in a terminal and complete the Google sign-in.
+- `node` on `PATH` for the tiny MCP client (or set `nodeBinary`).
+- The first run creates a global MCP entry in `~/.gemini/config/mcp_config.json` and a disposable custom agent per OpenCode session. See [Files it writes](#files-it-writes).
 
 ## Install
 
@@ -41,12 +50,9 @@ The plugin is a local OpenCode v2 plugin. Keep it next to the other local plugin
 }
 ```
 
-Reload OpenCode or restart the server:
-
-```bash
-opencode reload
-# or restart OpenCode / OpenChamber
-```
+Restart the OpenCode server (or OpenChamber). A plugin edit needs a clean
+server start: a hot reload can leave a warm `agy` process holding the previous
+tool set and MCP configuration.
 
 The provider is called **Antigravity (agy)**. Pick it in the model picker:
 
@@ -70,33 +76,47 @@ agy-agent/gemini-4-hydrogen#xhigh
 ## What to expect
 
 - **First turn:** roughly 20–30 seconds while `agy` warms up its conversation.
-- **Later turns:** the plugin keeps one `agy` process per OpenCode session. Turns reuse it, so they are much faster. After 10 idle minutes the process is stopped; the next turn resumes the saved agy conversation.
-- **New chat:** each OpenCode session gets its own agy conversation.
+- **Later turns:** the plugin keeps one `agy` process per OpenCode session. Turns reuse it, so they are much faster. After 5 idle minutes the process is stopped; the next turn resumes the saved agy conversation.
+- **New chat:** each OpenCode session gets its own agy conversation and its own custom-agent file.
 - **Edited / undone history:** if the OpenCode history no longer extends what agy has seen, the plugin starts a fresh agy conversation and seeds it with a bounded checkpoint of the transcript.
-- **Titles:** generated locally from the first prompt. No agy process is spent on titles.
+- **Titles:** OpenCode's title agent runs through the normal model path. A title costs one agy process, exactly as it costs one Claude process in the built-in provider.
 - **Compaction / transient generation:** one-shot `agy` runs, so they never pollute the chat conversation.
 - **Interrupt:** stops the agy process. The next turn resumes the saved conversation, including the partial turn.
 
-## Tools and permissions — the one real gap
+## Tools and permissions
 
-`agy` runs its own tools: `run_command`, `view_file`, `write_to_file`, `replace_file_content`, and the rest. It has **no host tool-call passthrough**, so OpenCode cannot substitute its own tools or enforce OpenCode's permission prompts.
+There is no longer a host-tool gap. The plugin gives agy a custom agent whose built-in file, shell, edit, browser, and subagent tools are removed (`tools: []`). In their place it exposes **OpenCode's full tool set** through an MCP server named `opencode-agy-tools`.
 
-The plugin surfaces agy's tool activity as **provider-executed tool parts** named `agy_*`, for example:
+- OpenCode executes every tool call. Its permission prompts, Plan agent restrictions, `skill` tool, `read`/`write`/`edit`, `shell`, `websearch`, `task`, `todo`, and MCP tools all apply exactly as they do for other providers.
+- Tool calls are ordinary OpenCode parts (`providerExecuted: false`), not `agy_*` provider-executed parts.
+- A tool call ends the current model step with reason `tool-calls`. The plugin parks agy, waits for OpenCode's tool result, releases the waiting MCP call, and continues the same agy turn. This is the same step/continuation model as Claude Agent.
+- The agent's system prompt is the native Antigravity prompt **plus** OpenCode's selected agent role, `AGENTS.md`/skill/MCP instruction sources, and a complete catalog of the available OpenCode tools. This is written to a per-session custom agent file; an instruction or tool change creates a new agent name and restarts the process.
+- The harness still has `call_mcp_tool`, `manage_task`, `list_resources`, and permission tools. They are not work tools; the agent prompt directs all work through the OpenCode bridge, and the stream hides those harness steps.
 
+The plugin adds this entry to `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "opencode-agy-tools": {
+      "command": "node",
+      "args": ["/path/to/opencode-agy-agent/src/mcp-client.mjs"],
+      "disabled": false
+    }
+  }
+}
 ```
-agy_run_command   { CommandLine: "ls -la" }
-agy_write_file    { Path: "/project/file.ts", ... }
-```
 
-They appear in the OpenCode transcript with their input and output, but they are marked as already executed by the provider. OpenCode does not run them, and its permission system does not see them.
+It is deliberately kept across plugin shutdowns because multiple OpenCode servers share it. The client reports an empty tool list when agy was not launched by OpenCode, so an interactive `agy` session sees a harmless empty server. Remove it with `agy mcp remove opencode-agy-tools` if you uninstall the plugin.
 
-Control agy with its own permission model instead:
+### Files it writes
 
-- `mode`: `plan`, `accept-edits`, or `auto` (see below).
-- `permissions`: agy's `allow` / `ask` / `deny` rules, passed with `--settings`.
-- OpenCode's **Plan** agent maps to `agy --mode plan`, which blocks writes and state-changing commands.
+| Path | Purpose | Cleanup |
+| --- | --- | --- |
+| `~/.gemini/config/mcp_config.json` | Stable `opencode-agy-tools` MCP entry. A one-time backup is written as `mcp_config.json.agy-agent-backup`. | Kept by design; remove manually on uninstall. |
+| `~/.gemini/config/agents/opencode-agy-*.md` | Per-session custom agent containing the system prompt and tool catalog. Mode `0600`, marker inside the file. | Removed on `session.deleted`/session end; stale marked files older than 24h are removed on startup. |
 
-There is no `--dangerously-skip-permissions` by default. The provider runs agy in the OpenCode session directory, so agy can edit the project. Use a worktree or `mode: "plan"` when you want a read-only run.
+No OAuth tokens or credentials are copied or read.
 
 ## Configuration
 
@@ -108,7 +128,7 @@ Settings can live in the provider block or in the plugin entry's `options`. Prov
     {
       "package": "file:///home/you/.config/opencode/opencode-agy-agent",
       "options": {
-        "mode": "auto"
+        "bridge": true
       }
     }
   ],
@@ -116,13 +136,13 @@ Settings can live in the provider block or in the plugin entry's `options`. Prov
     "agy-agent": {
       "settings": {
         "binary": "/usr/bin/agy",
-        "mode": "auto",
+        "nodeBinary": "node",
+        "idleMinutes": 5,
+        "timeoutMinutes": 30,
         "permissions": {
           "deny": ["command(sudo)", "write_file(.git/)"],
           "ask": ["command(*)"]
-        },
-        "idleMinutes": 10,
-        "timeoutMinutes": 30
+        }
       }
     }
   }
@@ -132,45 +152,51 @@ Settings can live in the provider block or in the plugin entry's `options`. Prov
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `binary` | `AGY_BIN` or `agy` | Path to the Antigravity CLI. |
-| `mode` | agy's own default | `plan` (read-only), `accept-edits` (edits auto-approved, commands still handled by agy), or `auto`. |
-| `permissions` | none | agy `permissions` object (`allow`, `ask`, `deny`) passed as `--settings`. |
+| `nodeBinary` | `AGY_AGENT_NODE` or `node` | Runtime used for the MCP client. |
+| `bridge` | `true` | Use the OpenCode custom agent + MCP tool bridge. Set `false` for the legacy native-tools mode (no OpenCode tool execution). |
+| `mode` | agy's own default | `plan`, `accept-edits`, or `auto`. This is agy's own mode; OpenCode Plan is enforced by the OpenCode agent/tool set. |
+| `permissions` | none | agy `permissions` object (`allow`, `ask`, `deny`) passed as `--settings`. The bridge adds `mcp(opencode-agy-tools/*)` to `allow`. |
 | `settings` | none | Arbitrary `settings.json` keys passed with `--settings`. |
-| `agent` | none | Antigravity custom agent, passed as `--agent`. |
-| `idleMinutes` | `10` | Minutes before an idle agy process is stopped. |
+| `agent` | none | Antigravity custom agent, used only when `bridge` is `false`. In bridge mode the per-session OpenCode agent file wins. |
+| `idleMinutes` | `5` | Minutes before an idle agy process is stopped. |
 | `timeoutMinutes` | `30` | Maximum wall time for one turn before it is killed. |
-| `includeHost` | `true` | Send OpenCode's agent role and project instructions on a new conversation. |
+| `includeHost` | `true` | Include OpenCode's agent role and project instructions in the custom-agent prompt. |
 
-Environment overrides: `AGY_BIN`, `AGY_AGENT_IDLE_MINUTES`, `AGY_AGENT_TIMEOUT_MINUTES`, `AGY_AGENT_DEBUG=1` (raw stream logging), `AGY_AGENT_MEDIA_DIR` (where attached images are written; default `/tmp/opencode/agy-agent`).
+Environment overrides: `AGY_BIN`, `AGY_AGENT_NODE`, `AGY_AGENT_IDLE_MINUTES`, `AGY_AGENT_TIMEOUT_MINUTES`, `AGY_AGENT_DEBUG=1` (agent-file/gateway/outcome traces), `AGY_AGENT_MEDIA_DIR` (where attached images are written; default `/tmp/opencode/agy-agent`).
 
 ## How it works
 
 1. `setup` registers the `agy-agent` provider and its model catalog, plus the `agy-agent` integration (`/connect` shows "Run `agy` in a terminal and sign in").
 2. `agy models` is discovered and cached for 24 hours; the built-in list is a fallback.
-3. Each OpenCode session gets one long-lived `agy --input-format stream-json --output-format stream-json` process. The plugin writes one user event per turn and reads `init`, `step_update`, and `result` NDJSON events.
-4. Text deltas become normal AI SDK text parts. Tool steps become provider-executed tool calls/results. Usage is converted from agy's cumulative counters into per-turn deltas.
-5. The OpenCode session ↔ agy conversation mapping is stored in plugin storage. Prefix matching decides whether to continue the same conversation or start a fresh one with a checkpoint.
-6. On `session.deleted`, the agy process is stopped and the mapping is removed.
+3. `setup` starts a localhost-only tool gateway with a random per-process token and ensures the stable `opencode-agy-tools` MCP entry.
+4. Each OpenCode session gets one long-lived `agy --input-format stream-json --output-format stream-json` process. A turn is written as one user event; `init`, `step_update`, and `result` NDJSON events are parsed.
+5. Text deltas become normal AI SDK text parts. Tool steps from the harness are hidden; real OpenCode tool calls come from the MCP gateway with normal tool parts.
+6. A tool call parks the turn (`readStep` returns `"tools"`). The next model request resolves the pending MCP calls from the tool results in the prompt and continues the same agy process.
+7. The OpenCode session ↔ agy conversation mapping, the user-message prefix, and the last usage are stored in plugin storage. Prefix matching decides whether to continue the same conversation or start a fresh one with a checkpoint.
+8. On `session.deleted`, the agy process is stopped, the session agent file is removed, and the mapping is deleted. A reaper backs up missed events and stops turns parked on a missing tool result after 30 minutes.
 
-No HTTP proxy is created. The only network traffic is `agy`'s own.
+No HTTP proxy is created. The gateway carries only local tool calls between the plugin and its own agy processes; model inference stays in `agy`.
 
 ## Feature parity with Claude Agent
+
+See [`PARITY.md`](./PARITY.md) for the full comparison. Short version:
 
 | Feature | Claude Agent | agy-agent |
 | --- | --- | --- |
 | Runs the local CLI | yes | yes |
 | Uses the existing login | yes | yes |
-| Model discovery | from Claude | from `agy models` |
-| Effort variants | yes | yes |
-| Streaming text | yes | yes |
-| Reasoning text | yes | no — `agy` reports reasoning tokens only |
-| Tool activity in the transcript | OpenCode tools | agy tools, provider-executed |
-| OpenCode executes tools | yes | no (agy has no passthrough) |
-| OpenCode permission prompts | yes | no |
+| Native base prompt + OpenCode role/instructions | yes | yes |
+| OpenCode executes tools | yes | yes, through the MCP bridge |
+| OpenCode permission prompts | yes | yes |
+| Skills (full body loaded on demand) | yes | yes |
+| Plan agent restrictions | yes | yes |
 | Session continuity | yes | yes |
-| Switching models mid-session | yes | starts a new agy conversation |
+| Tool-call step boundaries | yes | yes |
+| Titles / compaction | model calls | model calls; compaction is one-shot |
+| Reasoning text | yes | no — `agy` reports reasoning tokens only |
+| Native transcript fork | yes | no agy fork API; checkpoint fallback |
 | Usage / context / cost | yes | usage yes; cost shown as 0 (plan-covered) |
-| Titles / compaction | model calls | local title; one-shot compaction |
-| Web search provider | yes | not yet |
+| Web search | provider | OpenCode's `websearch` tool through the bridge |
 | Proxy / API impersonation | no | no |
 
 ## Troubleshooting
@@ -182,6 +208,10 @@ No HTTP proxy is created. The only network traffic is `agy`'s own.
 | `Antigravity CLI is out of quota` | Wait for the limit to reset or pick another model. |
 | First turn is slow | Expected: agy warms a conversation in 20–30s. Later turns reuse the process. |
 | Every turn is slow | The process may be dying between turns, or `idleMinutes` is too low. Check the OpenCode server log. |
+| `unknown agent "opencode-agy-…"` | The per-session agent file was removed. Restart the turn; the plugin rewrites it. Check `~/.gemini/config/agents/` and the server log. |
+| Tools never run / turn hangs | Check `AGY_AGENT_DEBUG=1` output. The MCP entry must exist; `node` must be on `PATH`; `mcp(opencode-agy-tools/*)` must be allowed. The gateway releases a call after 30 minutes. |
+| `opencode-agy-tools` appears in an interactive `agy` session | Expected: it has no tools outside OpenCode. Remove it with `agy mcp remove opencode-agy-tools` if you uninstall the plugin. |
+| After editing the plugin, the model sees only `manage_task` or old tools | Restart the server. A warm agy process keeps the tool/MCP configuration from its startup; a hot reload can leave it behind. |
 | Model missing from the picker | `opencode reload`, then check `opencode models \| grep agy-agent`. |
 | `agy` needs a different working directory | Sessions run in the OpenCode project location; use OpenCode's worktree/session feature to change it. |
 
@@ -191,7 +221,7 @@ No HTTP proxy is created. The only network traffic is `agy`'s own.
 cd ~/.config/opencode/opencode-agy-agent
 npm install
 npm run typecheck
-npm test          # unit tests; no agy process
+npm test          # 17 unit tests; the gateway test uses a local HTTP server, no agy process
 ```
 
 Live smoke test:
@@ -205,6 +235,13 @@ bun -e '
   console.log(r.status, r.response)
   await p.stop()
 '
+```
+
+Full bridge smoke test in a scratch directory:
+
+```bash
+opencode run --standalone --model 'agy-agent/gemini-3.8-flash#low' --auto \
+  'Use the shell tool to count the files here, then reply COUNT=<number>.'
 ```
 
 ## License

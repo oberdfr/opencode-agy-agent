@@ -1,19 +1,24 @@
 /**
  * AI SDK v3 language model backed by the local Antigravity CLI.
  *
- * The model emits normal text parts and marks agy's own tool steps as
- * provider-executed calls, so OpenCode records them without trying to execute
- * tools it does not have.
+ * With the MCP bridge, agy's OpenCode tool calls arrive through the gateway as
+ * normal OpenCode tool calls. The model stream ends at that tool boundary; the
+ * next request carries the tool result and resumes the same agy turn.
+ *
+ * Without the bridge (fallback), agy's own tool steps are marked as
+ * provider-executed calls so OpenCode can record them without executing them.
  */
 
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
+  LanguageModelV3FunctionTool,
   LanguageModelV3StreamPart,
   LanguageModelV3StreamResult,
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import { classifyAgyFailure, type AgyEvent, type AgyResult, type AgyStep } from "./agy.js"
+import type { ToolCall } from "./gateway.js"
 import type { ModelRequest, RequestKind, RunOutput, UsageDelta } from "./session-manager.js"
 import { PROVIDER_ID } from "./settings.js"
 import { isAbortError, toolName } from "./util.js"
@@ -25,14 +30,19 @@ const HIDDEN_TOOLS = new Set([
   "ask_permission",
   "ask_custom_permission",
   "ask_question",
+  "call_mcp_tool",
   "finish",
   "list_permissions",
+  "list_resources",
+  "manage_task",
   "wait",
   "wait_5_seconds",
 ])
 
 export interface Dependencies {
   run: (request: ModelRequest) => Promise<RunOutput>
+  bridge: boolean
+  defaultDirectory: string
 }
 
 let counter = 0
@@ -106,9 +116,18 @@ export class AgyLanguageModel implements LanguageModelV3 {
     const model =
       typeof providerOptions.agyModel === "string" ? providerOptions.agyModel : this.modelId
     const host = typeof providerOptions.agyHost === "string" ? providerOptions.agyHost : ""
+    const role = typeof providerOptions.agyRole === "string" ? providerOptions.agyRole : ""
+    const instructions =
+      typeof providerOptions.agyInstructions === "string" ? providerOptions.agyInstructions : ""
+    const plan = providerOptions.agyPlan === true
     const directory =
-      typeof providerOptions.agyDirectory === "string" ? providerOptions.agyDirectory : process.cwd()
+      typeof providerOptions.agyDirectory === "string"
+        ? providerOptions.agyDirectory
+        : this.dependencies.defaultDirectory
     const agentID = typeof providerOptions.agyAgentID === "string" ? providerOptions.agyAgentID : "build"
+    const tools = (options.tools ?? []).filter(
+      (tool): tool is LanguageModelV3FunctionTool => tool.type === "function",
+    )
 
     const turn = ++counter
     let textSequence = 0
@@ -118,7 +137,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
     let closed = false
     let cancelled = false
     let task: Promise<void> | undefined
-    const tools = new Map<string, { id: string; name: string; settled: boolean }>()
+    const nativeTools = new Map<string, { id: string; name: string; settled: boolean }>()
     let fallbackStep = 0
 
     return new Promise<LanguageModelV3StreamResult>((resolve) => {
@@ -143,12 +162,12 @@ export class AgyLanguageModel implements LanguageModelV3 {
             text += delta
             enqueue({ type: "text-delta", id: textID, delta })
           }
-          const emitToolCall = (step: AgyStep) => {
+          const emitNativeToolCall = (step: AgyStep) => {
             const info = step.tool_info
             const raw = info?.name || step.tool_name || "tool"
             if (HIDDEN_TOOLS.has(raw)) return undefined
             const key = stepKey(step, fallbackStep)
-            const existing = tools.get(key)
+            const existing = nativeTools.get(key)
             if (existing) return existing
             const id = `agy-tool-${turn}-${key}`
             const name = toolName(raw)
@@ -165,14 +184,14 @@ export class AgyLanguageModel implements LanguageModelV3 {
               providerExecuted: true,
             })
             const call = { id, name, settled: false }
-            tools.set(key, call)
+            nativeTools.set(key, call)
             return call
           }
-          const emitToolResult = (step: AgyStep) => {
+          const emitNativeToolResult = (step: AgyStep) => {
             const info = step.tool_info
             const raw = info?.name || step.tool_name || "tool"
             if (HIDDEN_TOOLS.has(raw)) return
-            const call = emitToolCall(step)
+            const call = emitNativeToolCall(step)
             if (!call || call.settled) return
             call.settled = true
             const error = info?.error
@@ -187,10 +206,9 @@ export class AgyLanguageModel implements LanguageModelV3 {
               isError: error !== undefined,
             })
           }
-          const emitSubagent = (step: AgyStep) => {
+          const emitNativeSubagent = (step: AgyStep) => {
             const key = stepKey(step, fallbackStep)
-            const existing = tools.get(key)
-            if (existing) return
+            if (nativeTools.has(key)) return
             const id = `agy-subagent-${turn}-${key}`
             closeText()
             const input = stringifyInput(step.subagent_info)
@@ -211,7 +229,7 @@ export class AgyLanguageModel implements LanguageModelV3 {
               result: { output: "Subagent finished." },
               isError: false,
             })
-            tools.set(key, { id, name: "agy_subagent", settled: true })
+            nativeTools.set(key, { id, name: "agy_subagent", settled: true })
           }
 
           const onEvent = (event: AgyEvent) => {
@@ -240,14 +258,31 @@ export class AgyLanguageModel implements LanguageModelV3 {
               return
             }
             if (step.step_type === "tool") {
+              // In bridge mode the MCP gateway emits the real OpenCode tool
+              // call. agy's own tool step is the harness half of that call.
+              if (this.dependencies.bridge) return
               if (step.subagent_info && !step.tool_info) {
-                emitSubagent(step)
+                emitNativeSubagent(step)
               } else if (step.state === "DONE" || step.state === "ERROR") {
-                emitToolResult(step)
+                emitNativeToolResult(step)
               } else {
-                emitToolCall(step)
+                emitNativeToolCall(step)
               }
             }
+          }
+
+          const onToolCall = (call: ToolCall) => {
+            if (closed || cancelled) return
+            closeText()
+            enqueue({ type: "tool-input-start", id: call.id, toolName: call.name })
+            enqueue({ type: "tool-input-delta", id: call.id, delta: call.input })
+            enqueue({ type: "tool-input-end", id: call.id })
+            enqueue({
+              type: "tool-call",
+              toolCallId: call.id,
+              toolName: call.name,
+              input: call.input,
+            })
           }
 
           enqueue({ type: "stream-start", warnings: [] })
@@ -259,29 +294,48 @@ export class AgyLanguageModel implements LanguageModelV3 {
               directory,
               host,
               agentID,
+              role,
+              instructions,
+              plan,
+              tools,
               kind,
               signal,
               onEvent,
+              onToolCall,
             })
             .then(
               (output) => {
                 if (closed || cancelled) return
+                if (output.kind === "tools") {
+                  closeText()
+                  enqueue({
+                    type: "finish",
+                    usage: usage(output.usage),
+                    finishReason: { unified: "tool-calls", raw: "tools" },
+                  })
+                  closed = true
+                  controller.close()
+                  return
+                }
                 const result = output.result
+                if (!result) {
+                  closed = true
+                  controller.error(new Error("Antigravity CLI returned no result."))
+                  return
+                }
                 const finalText = result.response ?? ""
-                if (finalText) {
-                  if (!text) {
-                    emitText(finalText)
-                  } else if (finalText.startsWith(text)) {
-                    emitText(finalText.slice(text.length))
-                  } else if (finalText !== text) {
-                    console.error("[agy-agent] agy's final response did not match the streamed text")
-                  }
+                if (finalText && !text) {
+                  emitText(finalText)
+                } else if (finalText && text && finalText.startsWith(text) && finalText.length > text.length) {
+                  emitText(finalText.slice(text.length))
                 }
                 const status = result.status ?? "SUCCESS"
                 if (status === "ERROR") {
                   closeText()
                   closed = true
-                  controller.error(classifyAgyFailure(result.error || "Antigravity CLI reported an error."))
+                  const failure = classifyAgyFailure(result.error || "Antigravity CLI reported an error.")
+                  if (process.env.AGY_AGENT_DEBUG) console.error("[agy-agent] failure", failure.message, failure.detail)
+                  controller.error(failure)
                   return
                 }
                 if ((status === "CANCELED" || status === "INTERRUPTED") && signal.aborted) {
