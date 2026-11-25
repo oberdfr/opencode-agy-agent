@@ -24,7 +24,7 @@
 import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { existsSync } from "node:fs"
-import { chmod, lstat, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 
@@ -106,15 +106,38 @@ function updateRegistry(update) {
   })
 }
 
-/** Every account in switching order: the system sign-in first, then added ones. */
+let systemEmailCache = { at: 0, email: undefined }
+
+/** The Google account the user's own `agy` is signed in to, from agy's logs. */
+export async function systemEmail() {
+  if (Date.now() - systemEmailCache.at < 10 * 60 * 1000) return systemEmailCache.email
+  const email = await emailFromLogs(join(realGeminiDir(), ".."), join(realGeminiDir(), "antigravity-cli", "log"))
+  systemEmailCache = { at: Date.now(), email: email ?? systemEmailCache.email }
+  return systemEmailCache.email
+}
+
+/**
+ * Every account in switching order: the system sign-in first, then added
+ * ones. An added account that is the same Google account as the system
+ * sign-in shares its quota, so it is left out.
+ */
 export async function listAccounts() {
   const registry = await readRegistry()
-  const added = registry.accounts.map((account) => ({
-    ...account,
-    system: false,
-    label: account.label || account.email || account.id,
-  }))
-  const system = { id: SYSTEM_ACCOUNT, system: true, label: "System sign-in", disabled: !registry.useSystem }
+  const email = await systemEmail().catch(() => undefined)
+  const added = registry.accounts
+    .filter((account) => !email || account.email !== email)
+    .map((account) => ({
+      ...account,
+      system: false,
+      label: account.label || account.email || account.id,
+    }))
+  const system = {
+    id: SYSTEM_ACCOUNT,
+    system: true,
+    email,
+    label: email ?? "System sign-in",
+    disabled: !registry.useSystem,
+  }
   return [system, ...added]
 }
 
@@ -463,11 +486,15 @@ function newAccountId() {
   return `acct-${randomBytes(4).toString("hex")}`
 }
 
-async function emailFromLogs(home) {
-  const dir = join(home, ".gemini", "antigravity-cli", "log")
+async function emailFromLogs(home, logDir) {
+  const dir = logDir ?? join(home, ".gemini", "antigravity-cli", "log")
   let names = []
   try {
-    names = (await readdir(dir)).sort().reverse()
+    const logs = (await readdir(dir)).filter((name) => name.endsWith(".log"))
+    const dated = await Promise.all(
+      logs.map(async (name) => ({ name, at: (await stat(join(dir, name)).catch(() => undefined))?.mtimeMs ?? 0 })),
+    )
+    names = dated.sort((a, b) => b.at - a.at).slice(0, 20).map((entry) => entry.name)
   } catch {
     return undefined
   }
@@ -678,46 +705,70 @@ export async function setAccountEnabled(id, enabled) {
 /** Usage windows in OpenChamber's quota wire shape (usage.read data). */
 export async function openChamberUsage(options = {}) {
   const { accounts, cache } = await refreshQuotas(options)
-  const windows = {}
-  const errors = []
-  let count = 0
   const active = accounts.find((account) => account.id === cache.active) ?? accounts[0]
-  const ordered = active ? [active, ...accounts.filter((account) => account !== active)] : accounts
-  const multiple = ordered.length > 1
-  for (const account of ordered) {
-    const entry = cache.accounts[account.id]
-    if (!entry) continue
-    if (!entry.ok) {
-      errors.push(`${account.label}: ${entry.error ?? "no data"}`)
+  const others = accounts.filter((account) => account !== active)
+  const toWire = (window) => ({
+    usedPercent: Math.round((100 - window.remainingPercent) * 100) / 100,
+    windowSeconds: window.windowSeconds ?? null,
+    resetAt: window.resetAt ?? null,
+    valueLabel: `${window.remainingPercent}% left`,
+  })
+
+  // OpenChamber's sidebar shows every window and only the models picked in
+  // Settings → Usage; Settings shows both. So the current account is the
+  // windows, and every other account is listed as "models", one per window
+  // (OpenChamber shows a model's first window only).
+  const windows = {}
+  const entry = active ? cache.accounts[active.id] : undefined
+  for (const window of entry?.ok ? entry.windows : []) {
+    if (Object.keys(windows).length >= 32) break
+    windows[`${groupShortName(window.group)} ${window.kind}`.slice(0, 128)] = toWire(window)
+  }
+
+  const models = {}
+  const errors = []
+  for (const account of others) {
+    const other = cache.accounts[account.id]
+    if (!other?.ok) {
+      const error = other?.error ?? "no quota reading yet"
+      errors.push(`${account.label}: ${error}`)
+      const status = other?.needsAuth
+        ? "Signed out"
+        : /verify your account|eligib/i.test(error)
+          ? "Needs Google verification"
+          : "Unavailable"
+      models[`${account.label} · ${status}`.slice(0, 128)] = {
+        windows: { [status]: { usedPercent: null, windowSeconds: null, resetAt: null, valueLabel: status } },
+      }
       continue
     }
-    for (const window of entry.windows) {
-      if (count >= 32) break
-      const prefix = multiple ? `${account.id === active?.id ? "● " : ""}${account.label} · ` : ""
-      const name = `${prefix}${groupShortName(window.group)} ${window.kind}`.slice(0, 128)
-      windows[name] = {
-        usedPercent: Math.round((100 - window.remainingPercent) * 100) / 100,
-        windowSeconds: window.windowSeconds ?? null,
-        resetAt: window.resetAt ?? null,
-        valueLabel: `${window.remainingPercent}% left`,
-      }
-      count++
+    for (const window of other.windows) {
+      if (Object.keys(models).length >= 64) break
+      const name = `${account.label} · ${groupShortName(window.group)} ${window.kind}`.slice(0, 128)
+      models[name] = { windows: { [`${groupShortName(window.group)} ${window.kind}`.slice(0, 128)]: toWire(window) } }
     }
   }
-  const usable = accounts.filter((account) => cache.accounts[account.id]?.ok).length
-  if (count === 0) {
+
+  if (Object.keys(windows).length === 0) {
+    const reason = entry?.error ?? "no quota reading yet"
     return {
       ok: false,
       configured: true,
-      error: (errors.join("; ") || "No Antigravity quota available yet.").slice(0, 2000),
+      error: `${active?.label ?? "Antigravity"}: ${reason}`.slice(0, 2000),
       planLabel: null,
       usage: null,
     }
   }
+  const usable = accounts.filter((account) => cache.accounts[account.id]?.ok).length
+  const usage = { windows }
+  if (Object.keys(models).length > 0) usage.models = models
   return {
     ok: true,
     configured: true,
-    planLabel: multiple ? `${active?.label ?? "agy"} (${usable}/${accounts.length} accounts)` : (active?.label ?? null),
-    usage: { windows },
+    planLabel: (accounts.length > 1
+      ? `${active?.label ?? "agy"} · ${usable}/${accounts.length} accounts${errors.length ? ` · ${errors.length} unavailable` : ""}`
+      : (active?.label ?? "agy")
+    ).slice(0, 128),
+    usage,
   }
 }

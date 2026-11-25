@@ -53,6 +53,14 @@ export interface QuotaOptions {
   force?: boolean
 }
 
+export interface UsageWindow {
+  usedPercent: number | null
+  windowSeconds: number | null
+  resetAt: number | null
+  valueLabel: string
+}
+
+export declare function systemEmail(): Promise<string | undefined>
 export declare function dataRoot(): string
 export declare function realGeminiDir(): string
 export declare function accountHome(id: string): string
@@ -82,5 +90,8 @@ export declare function openChamberUsage(options?: QuotaOptions): Promise<{
   configured: boolean
   error?: string
   planLabel: string | null
-  usage: { windows: Record<string, { usedPercent: number; windowSeconds: number | null; resetAt: number | null; valueLabel: string }> } | null
+  usage: {
+    windows: Record<string, UsageWindow>
+    models?: Record<string, { windows: Record<string, UsageWindow> }>
+  } | null
 }>

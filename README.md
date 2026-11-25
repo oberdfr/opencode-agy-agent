@@ -143,7 +143,7 @@ How it works, and why it survives agy updates:
 
 ### Quota in OpenChamber
 
-`openchamber-extension/` is an OpenChamber usage extension (`ext-agy`) that reports every account's windows (5-hour and weekly, per group). Install it once from **Settings → Extensions → install from path** (choose that folder) and allow its `service` capability, or:
+`openchamber-extension/` is an OpenChamber usage extension (`ext-agy`). Its windows are the **current** account's limits (5-hour and weekly, Gemini and Claude/GPT), which is what the sidebar shows. Every other account is reported as a "model" entry (`<email> · Gemini 5h`, or `<email> · Needs Google verification`), so all accounts appear in **Settings → Usage → Antigravity CLI**; there you can also toggle individual entries into the sidebar. The sidebar shows only selected models, so set a selection for `ext-agy` once (for example `"usageSelectedModels": {"ext-agy": ["current-account-only"]}` via `PUT /api/config/settings`, keeping the other providers' entries) or toggle the entries off in Settings. An added account that is the same Google account as the system sign-in is ignored, and the system account is labelled with its email. Install it once from **Settings → Extensions → install from path** (choose that folder) and allow its `service` capability, or:
 
 ```bash
 curl -X POST -H 'content-type: application/json' --data "{\"path\":\"$PWD/openchamber-extension\"}" http://127.0.0.1:<openchamber-port>/api/guests
