@@ -11,7 +11,16 @@
 
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin"
-import { AgyProcess, runAgyOnce, type AgyEvent, type AgyResult, type AgyUsage } from "./agy.js"
+import { AgyProcess, classifyAgyFailure, runAgyOnce, type AgyEvent, type AgyResult, type AgyUsage } from "./agy.js"
+import {
+  SYSTEM_ACCOUNT,
+  accountEnv,
+  chooseAccount,
+  listAccounts,
+  markExhausted,
+  refreshQuotas,
+  setActiveAccount,
+} from "./accounts-core.mjs"
 import { MCP_SERVER, agentBody, ensureAgentFile, removeAgentFile, utilityBody } from "./host.js"
 import type { AgyToolGateway, ToolCall } from "./gateway.js"
 import { checkpoint, flattenPrompt, isPrefix, promptUserTexts } from "./prompt.js"
@@ -93,6 +102,26 @@ interface Entry {
   parkedAt?: number
   /** A model request is running for this session right now. */
   active?: boolean
+  /** Antigravity account this process runs as. */
+  accountID: string
+}
+
+/** A transparent retry on another account after a quota failure. */
+interface Retry {
+  accountID: string
+  conversationID?: string
+  text: string
+  tried: string[]
+}
+
+const MAX_ACCOUNT_RETRIES = 8
+
+function switchNote(resend: string | undefined): string {
+  const note =
+    "[Host note: the previous attempt stopped because the Antigravity account ran out of quota, so this session moved to another account."
+  return resend
+    ? `${note} If you already received the message below, continue where you stopped instead of starting over.]\n\n${resend}`
+    : `${note} Continue exactly where you stopped.]`
 }
 
 function mergePermissions(
@@ -115,6 +144,7 @@ function launchConfig(
   agentName: string | undefined,
   gateway: AgyToolGateway,
   bridge: boolean,
+  accountID: string = SYSTEM_ACCOUNT,
 ): {
   binary: string
   cwd: string
@@ -138,8 +168,37 @@ function launchConfig(
     agent: agentName ?? (bridge ? undefined : settings.agent),
     settings: Object.keys(agySettings).length > 0 ? agySettings : undefined,
     conversation: conversationID,
-    env: bridge && request.sessionID ? gateway.env(request.sessionID) : undefined,
+    env: launchEnv(
+      bridge && request.sessionID ? gateway.env(request.sessionID) : undefined,
+      accountEnv(accountID),
+    ),
   }
+}
+
+function launchEnv(...parts: Array<Record<string, string> | undefined>): Record<string, string> | undefined {
+  const merged = Object.assign({}, ...parts.filter(Boolean)) as Record<string, string>
+  return Object.keys(merged).length > 0 ? merged : undefined
+}
+
+/**
+ * The account for a new agy process: the current one while it has quota for
+ * the model, otherwise the next account that has. With one account this is
+ * always the system sign-in, as before multi-account support.
+ */
+async function pickAccount(model: string, current: string | undefined, binary: string): Promise<string> {
+  let enabled: Awaited<ReturnType<typeof listAccounts>>
+  try {
+    enabled = (await listAccounts()).filter((account) => !account.disabled)
+  } catch {
+    return current ?? SYSTEM_ACCOUNT
+  }
+  if (enabled.length <= 1) return enabled[0]?.id ?? SYSTEM_ACCOUNT
+  // Keep the cached quota reasonably fresh without delaying the turn.
+  void refreshQuotas({ binary, maxAgeMs: 10 * 60 * 1000 }).catch(() => {})
+  const chosen = await chooseAccount(model, { current }).catch(() => undefined)
+  const id = chosen?.id ?? current ?? enabled[0].id
+  await setActiveAccount(id).catch(() => {})
+  return id
 }
 
 function configKey(launch: ReturnType<typeof launchConfig>): string {
@@ -195,19 +254,22 @@ export class AgyRunner {
     return entry?.agentPath
   }
 
-  private async runPrimary(request: ModelRequest): Promise<RunOutput> {
+  private async runPrimary(request: ModelRequest, retry?: Retry): Promise<RunOutput> {
     const sessionID = request.sessionID!
     const settings = await this.settings()
     const state = await this.store.get(sessionID)
     const users = await promptUserTexts(request.prompt, sessionID)
-    const pending = this.gateway.hasPending(sessionID)
+    const pending = retry ? false : this.gateway.hasPending(sessionID)
 
     let entry = AgyRunner.entries.get(sessionID)
     let continuation = false
     let text = ""
     let conversationID: string | undefined
 
-    if (pending) {
+    if (retry) {
+      conversationID = retry.conversationID
+      text = retry.text
+    } else if (pending) {
       if (!entry || !entry.process.alive) {
         // The warm process died while a tool was running. There is no harness
         // left to receive the result; start a fresh conversation with the
@@ -275,7 +337,13 @@ export class AgyRunner {
       agent = await ensureAgentFile({ sessionID, body, isolated: !settings.nativePrompt })
     }
 
-    const launch = launchConfig(settings, request, conversationID, agent?.name, this.gateway, true)
+    const accountID =
+      continuation && entry
+        ? entry.accountID
+        : retry
+          ? retry.accountID
+          : await pickAccount(request.model, entry?.accountID, settings.binary)
+    const launch = launchConfig(settings, request, conversationID, agent?.name, this.gateway, true, accountID)
     if (process.env.AGY_AGENT_DEBUG) {
       console.error("[agy-agent] run", JSON.stringify({
         sessionID,
@@ -312,6 +380,7 @@ export class AgyRunner {
         configKey: key,
         lastUsed: Date.now(),
         agentPath: agent?.path,
+        accountID,
       }
       AgyRunner.entries.set(sessionID, entry)
       this.owned.add(sessionID)
@@ -328,8 +397,18 @@ export class AgyRunner {
 
     entry.active = true
     const current = entry
+    // Whether this attempt already produced anything the user saw; decides
+    // what a quota retry on another account resends.
+    let emitted = false
+    const onEvent = (event: AgyEvent) => {
+      if (event.event === "step_update") emitted = true
+      request.onEvent(event)
+    }
     this.gateway.register(sessionID, request.tools, {
-      emit: request.onToolCall ?? (() => {}),
+      emit: (call) => {
+        emitted = true
+        ;(request.onToolCall ?? (() => {}))(call)
+      },
       park: () => current.process.park(),
     })
 
@@ -345,7 +424,7 @@ export class AgyRunner {
       const outcome = await entry.process.readStep({
         signal: request.signal,
         timeoutMs: settings.timeoutMinutes * 60_000,
-        onEvent: request.onEvent,
+        onEvent,
       })
       const conversation = entry.process.conversationID ?? conversationID
       const resultUsers = continuation ? (state?.users ?? users) : users
@@ -384,6 +463,41 @@ export class AgyRunner {
           conversation: entry.process.conversationID,
           diagnostics: entry.process.diagnostics.slice(-1000),
         }))
+      }
+      if (status === "ERROR" && !request.signal?.aborted) {
+        const tried = [...(retry?.tried ?? []), accountID]
+        const message = result.error ?? ""
+        if (classifyAgyFailure(message).code === "agy.quota" && tried.length <= MAX_ACCOUNT_RETRIES) {
+          await markExhausted(accountID, request.model, message).catch(() => {})
+          const next = await chooseAccount(request.model, { exclude: tried }).catch(() => undefined)
+          if (next) {
+            if (process.env.AGY_AGENT_DEBUG) {
+              console.error("[agy-agent] quota switch", JSON.stringify({ sessionID, from: accountID, to: next.id }))
+            }
+            await setActiveAccount(next.id).catch(() => {})
+            const nothingYet = !emitted && !continuation
+            const original = retry ? retry.text : text
+            const retryText = conversation ? switchNote(nothingYet ? original : undefined) : original
+            this.gateway.clear(sessionID, "The Antigravity account ran out of quota; retrying on another account.")
+            await this.closeEntry(sessionID)
+            const output = await this.runPrimary(request, {
+              accountID: next.id,
+              conversationID: conversation,
+              text: retryText,
+              tried,
+            })
+            // Usage reported by the failed attempt still counts.
+            const failed = usageDelta(result.usage, current.reportedUsage)
+            output.usage = {
+              input: output.usage.input + failed.input,
+              cacheRead: output.usage.cacheRead + failed.cacheRead,
+              output: output.usage.output + failed.output,
+              thinking: output.usage.thinking + failed.thinking,
+              raw: output.usage.raw,
+            }
+            return output
+          }
+        }
       }
       if (status === "SUCCESS" || status === "CANCELED" || status === "INTERRUPTED") {
         if (conversation) {
@@ -470,7 +584,7 @@ export class AgyRunner {
       }
     }
     if (!entry) {
-      entry = { process: new AgyProcess(launch), configKey: key, lastUsed: Date.now() }
+      entry = { process: new AgyProcess(launch), configKey: key, lastUsed: Date.now(), accountID: SYSTEM_ACCOUNT }
       AgyRunner.entries.set(sessionID, entry)
       this.owned.add(sessionID)
     }
@@ -552,13 +666,32 @@ export class AgyRunner {
         })
       : undefined
     try {
-      const launch = launchConfig(settings, request, undefined, agent?.name, this.gateway, false)
-      const { result, conversationID } = await runAgyOnce(launch, text, {
-        signal: request.signal,
-        timeoutMs: settings.timeoutMinutes * 60_000,
-        onEvent: request.onEvent,
-      })
-      return { kind: "result", result, usage: usageDelta(result.usage, undefined), conversationID }
+      const tried: string[] = []
+      let accountID = await pickAccount(request.model, undefined, settings.binary)
+      for (;;) {
+        const launch = launchConfig(settings, request, undefined, agent?.name, this.gateway, false, accountID)
+        const { result, conversationID } = await runAgyOnce(launch, text, {
+          signal: request.signal,
+          timeoutMs: settings.timeoutMinutes * 60_000,
+          onEvent: request.onEvent,
+        })
+        tried.push(accountID)
+        if (
+          result.status === "ERROR" &&
+          !request.signal?.aborted &&
+          classifyAgyFailure(result.error ?? "").code === "agy.quota" &&
+          tried.length <= MAX_ACCOUNT_RETRIES
+        ) {
+          await markExhausted(accountID, request.model, result.error).catch(() => {})
+          const next = await chooseAccount(request.model, { exclude: tried }).catch(() => undefined)
+          if (next) {
+            await setActiveAccount(next.id).catch(() => {})
+            accountID = next.id
+            continue
+          }
+        }
+        return { kind: "result", result, usage: usageDelta(result.usage, undefined), conversationID }
+      }
     } finally {
       await removeAgentFile(agent?.path)
     }

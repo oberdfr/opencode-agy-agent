@@ -1,0 +1,723 @@
+/**
+ * Antigravity accounts and quota, shared by the OpenCode plugin, the
+ * OpenChamber usage extension and the `agy-accounts` CLI. Plain Node ESM so
+ * every one of them can load it without a build step.
+ *
+ * How accounts stay separate without touching credentials:
+ *
+ *   - The "system" account is whatever `agy` is signed in to for this user
+ *     (the system keyring). It runs with the normal environment.
+ *   - Every added account runs agy with its own HOME and with the D-Bus
+ *     session bus disabled. agy then cannot reach the shared keyring and
+ *     keeps that account's sign-in in its own file storage under that HOME.
+ *     agy performs the sign-in itself (`agy acp` → `authenticate`, Google's
+ *     loopback redirect); this module only shows the sign-in URL to the user.
+ *     It never reads, copies, writes or refreshes a token.
+ *   - The added HOME links back to the user's real Antigravity data that must
+ *     be shared (`~/.gemini/config`, conversations, brain, settings), so a
+ *     conversation started with one account can continue with another.
+ *
+ * Quota comes from agy's own read-only `/quota` slash command in print mode
+ * (one tab-separated record per line), run once per account.
+ */
+
+import { spawn } from "node:child_process"
+import { randomBytes } from "node:crypto"
+import { existsSync } from "node:fs"
+import { chmod, lstat, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises"
+import { homedir, tmpdir } from "node:os"
+import { dirname, join, resolve, sep } from "node:path"
+
+export const SYSTEM_ACCOUNT = "system"
+const QUOTA_TTL_MS = 2 * 60 * 1000
+const LOGIN_TIMEOUT_MS = 10 * 60 * 1000
+
+/** Directory for the plugin's own account data. Never inside ~/.gemini. */
+export function dataRoot() {
+  const configured = process.env.AGY_AGENT_DATA_DIR
+  if (configured && configured.trim()) return resolve(configured)
+  const base = process.env.XDG_DATA_HOME && process.env.XDG_DATA_HOME.trim()
+    ? process.env.XDG_DATA_HOME
+    : join(homedir(), ".local", "share")
+  return join(base, "opencode-agy-agent")
+}
+
+/** The user's real Antigravity directory (shared by every account). */
+export function realGeminiDir() {
+  const configured = process.env.ANTIGRAVITY_GEMINI_DIR || process.env.GEMINI_DIR
+  return configured && configured.trim() ? configured : join(homedir(), ".gemini")
+}
+
+const registryPath = () => join(dataRoot(), "accounts.json")
+const quotaPath = () => join(dataRoot(), "quota.json")
+const accountsDir = () => join(dataRoot(), "accounts")
+
+function validId(id) {
+  return typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(id)
+}
+
+export function accountHome(id) {
+  if (!validId(id) || id === SYSTEM_ACCOUNT) throw new Error(`Invalid Antigravity account id: ${id}`)
+  return join(accountsDir(), id, "home")
+}
+
+async function readJson(path, fallback) {
+  try {
+    return JSON.parse(await readFile(path, "utf8"))
+  } catch {
+    return fallback
+  }
+}
+
+async function writeJson(path, value) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const temp = `${path}.${process.pid}-${randomBytes(4).toString("hex")}.tmp`
+  await writeFile(temp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 })
+  await rename(temp, path)
+}
+
+function normalizeRegistry(value) {
+  const accounts = Array.isArray(value?.accounts)
+    ? value.accounts.filter((account) => validId(account?.id) && account.id !== SYSTEM_ACCOUNT)
+    : []
+  return {
+    version: 1,
+    /** false: the system sign-in is not offered for auto-switching. */
+    useSystem: value?.useSystem !== false,
+    accounts: accounts.map((account) => ({
+      id: account.id,
+      email: typeof account.email === "string" ? account.email : undefined,
+      label: typeof account.label === "string" ? account.label : undefined,
+      addedAt: typeof account.addedAt === "number" ? account.addedAt : Date.now(),
+      disabled: account.disabled === true,
+    })),
+  }
+}
+
+export async function readRegistry() {
+  return normalizeRegistry(await readJson(registryPath(), {}))
+}
+
+function updateRegistry(update) {
+  return serialized(async () => {
+    const next = normalizeRegistry(update(await readRegistry()))
+    await writeJson(registryPath(), next)
+    return next
+  })
+}
+
+/** Every account in switching order: the system sign-in first, then added ones. */
+export async function listAccounts() {
+  const registry = await readRegistry()
+  const added = registry.accounts.map((account) => ({
+    ...account,
+    system: false,
+    label: account.label || account.email || account.id,
+  }))
+  const system = { id: SYSTEM_ACCOUNT, system: true, label: "System sign-in", disabled: !registry.useSystem }
+  return [system, ...added]
+}
+
+/**
+ * Environment for an agy process that must run as `id`. The system account
+ * runs with the caller's environment unchanged.
+ */
+export function accountEnv(id) {
+  if (!id || id === SYSTEM_ACCOUNT) return {}
+  const home = accountHome(id)
+  return {
+    HOME: home,
+    // No session bus: agy cannot use the shared keyring and keeps this
+    // account's sign-in in its own file storage under HOME.
+    DBUS_SESSION_BUS_ADDRESS: "disabled:",
+    XDG_CONFIG_HOME: join(home, ".config"),
+    XDG_DATA_HOME: join(home, ".local", "share"),
+    XDG_STATE_HOME: join(home, ".local", "state"),
+    XDG_CACHE_HOME: join(home, ".cache"),
+  }
+}
+
+async function ensureLink(link, target, kind) {
+  try {
+    await lstat(link)
+    return
+  } catch {
+    // missing: create below
+  }
+  if (!existsSync(target)) {
+    if (kind === "dir") await mkdir(target, { recursive: true })
+    else return
+  }
+  await mkdir(dirname(link), { recursive: true })
+  await symlink(target, link, kind === "dir" ? "dir" : "file").catch(() => {})
+}
+
+/**
+ * Create (or repair) an account HOME. Only data that conversations need to
+ * survive a switch is linked to the real Antigravity directory; the sign-in
+ * itself stays in the account HOME.
+ */
+export async function prepareHome(id) {
+  const home = accountHome(id)
+  const real = realGeminiDir()
+  await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true, mode: 0o700 })
+  await chmod(join(accountsDir(), id), 0o700).catch(() => {})
+  await ensureLink(join(home, ".gemini", "config"), join(real, "config"), "dir")
+  for (const name of ["conversations", "brain", "knowledge"]) {
+    await ensureLink(join(home, ".gemini", "antigravity-cli", name), join(real, "antigravity-cli", name), "dir")
+  }
+  await ensureLink(
+    join(home, ".gemini", "antigravity-cli", "settings.json"),
+    join(real, "antigravity-cli", "settings.json"),
+    "file",
+  )
+  return home
+}
+
+// ---------------------------------------------------------------- quota
+
+/**
+ * Parse agy's `/quota` print-mode output:
+ * `<group>\t<window label>\t<NN%>\t<reset ISO time>` per line.
+ */
+export function parseQuota(text) {
+  const windows = []
+  for (const line of String(text).split(/\r?\n/)) {
+    const cells = line.split("\t").map((cell) => cell.trim())
+    if (cells.length < 3) continue
+    const match = /^(\d+(?:\.\d+)?)\s*%$/.exec(cells[2])
+    if (!match) continue
+    const label = cells[1]
+    const resetAt = cells[3] ? Date.parse(cells[3]) : NaN
+    windows.push({
+      group: cells[0],
+      label,
+      kind: windowKind(label),
+      windowSeconds: windowSeconds(label),
+      remainingPercent: Math.max(0, Math.min(100, Number(match[1]))),
+      resetAt: Number.isFinite(resetAt) ? resetAt : undefined,
+    })
+  }
+  return windows
+}
+
+const NUMBER_WORDS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, ten: 10, twelve: 12, twenty: 20 }
+
+function windowKind(label) {
+  if (/week/i.test(label)) return "weekly"
+  if (/day|daily/i.test(label)) return "daily"
+  const hours = /(\d+|[a-z]+)[\s-]*hour/i.exec(label)
+  if (hours) {
+    const value = Number(hours[1]) || NUMBER_WORDS[hours[1].toLowerCase()]
+    if (value) return `${value}h`
+  }
+  return label.replace(/\s*(limit|remaining)\s*/gi, " ").trim().toLowerCase() || "window"
+}
+
+function windowSeconds(label) {
+  const kind = windowKind(label)
+  if (kind === "weekly") return 7 * 24 * 3600
+  if (kind === "daily") return 24 * 3600
+  const hours = /^(\d+)h$/.exec(kind)
+  return hours ? Number(hours[1]) * 3600 : undefined
+}
+
+/** Short group name for display: "Gemini", "Claude/GPT". */
+export function groupShortName(group) {
+  if (/claude|gpt/i.test(group)) return "Claude/GPT"
+  if (/gemini/i.test(group)) return "Gemini"
+  return group.replace(/\s*models?\s*$/i, "").trim() || group
+}
+
+/** Which quota group a model slug draws from, by name only. */
+export function groupMatchesModel(group, model) {
+  const slug = String(model || "").toLowerCase()
+  const name = String(group || "").toLowerCase()
+  const thirdParty = /^(claude|gpt|o\d)/.test(slug)
+  if (thirdParty) return /claude|gpt|openai|anthropic/.test(name)
+  if (/gemini|orchestrator/.test(slug)) return /gemini/.test(name)
+  return false
+}
+
+function runAgy(binary, args, env, timeoutMs, stopWhen) {
+  return new Promise((resolvePromise) => {
+    let stdout = ""
+    let stderr = ""
+    let done = false
+    let child
+    try {
+      child = spawn(binary, args, {
+        cwd: tmpdir(),
+        env: { ...process.env, ...env },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+    } catch (error) {
+      resolvePromise({ code: -1, stdout, stderr: String(error?.message ?? error) })
+      return
+    }
+    const finish = (code) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolvePromise({ code, stdout, stderr })
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL")
+      } catch {}
+      finish(-2)
+    }, timeoutMs)
+    timer.unref?.()
+    child.stdout.setEncoding("utf8")
+    child.stderr.setEncoding("utf8")
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk
+      if (stopWhen && stopWhen(stdout)) {
+        try {
+          child.kill("SIGKILL")
+        } catch {}
+        finish(-3)
+      }
+    })
+    child.stderr.on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-8000)
+    })
+    child.on("error", (error) => {
+      stderr += String(error?.message ?? error)
+      finish(-1)
+    })
+    child.on("close", (code) => finish(code ?? -1))
+  })
+}
+
+const NEEDS_AUTH = /authentication required|not logged in|please visit the url to log in/i
+
+/** Read one account's quota with agy's own `/quota` command. */
+export async function fetchQuota(id, options = {}) {
+  const binary = options.binary || process.env.AGY_BIN || "agy"
+  const env = accountEnv(id)
+  if (id && id !== SYSTEM_ACCOUNT) await prepareHome(id)
+  const result = await runAgy(binary, ["-p", "/quota"], env, options.timeoutMs ?? 60_000, (out) => NEEDS_AUTH.test(out))
+  const fetchedAt = Date.now()
+  if (NEEDS_AUTH.test(result.stdout) || NEEDS_AUTH.test(result.stderr)) {
+    return { ok: false, needsAuth: true, error: "This Antigravity account is signed out.", windows: [], fetchedAt }
+  }
+  const windows = parseQuota(result.stdout)
+  if (windows.length === 0) {
+    const detail = (result.stderr || result.stdout).trim().split("\n").slice(-3).join(" ").slice(0, 500)
+    return { ok: false, error: detail || `agy /quota returned nothing (exit ${result.code}).`, windows, fetchedAt }
+  }
+  return { ok: true, windows, fetchedAt }
+}
+
+export async function readQuotaCache() {
+  const value = await readJson(quotaPath(), {})
+  return {
+    active: typeof value?.active === "string" ? value.active : SYSTEM_ACCOUNT,
+    accounts: value?.accounts && typeof value.accounts === "object" ? value.accounts : {},
+  }
+}
+
+// Read-modify-write of the shared JSON files, one at a time in this process,
+// so a background quota refresh cannot undo an account switch.
+let fileQueue = Promise.resolve()
+function serialized(work) {
+  const run = fileQueue.then(work, work)
+  fileQueue = run.catch(() => {})
+  return run
+}
+
+function updateQuotaCache(update) {
+  return serialized(async () => {
+    const next = update(await readQuotaCache())
+    await writeJson(quotaPath(), next)
+    return next
+  })
+}
+
+/** Refresh quota for every enabled account whose cached value is stale. */
+export async function refreshQuotas(options = {}) {
+  const accounts = (await listAccounts()).filter((account) => !account.disabled)
+  const cache = await readQuotaCache()
+  const ttl = options.maxAgeMs ?? QUOTA_TTL_MS
+  const stale = accounts.filter((account) => {
+    const entry = cache.accounts[account.id]
+    return options.force || !entry || Date.now() - (entry.fetchedAt ?? 0) > ttl
+  })
+  const results = await Promise.all(stale.map(async (account) => [account.id, await fetchQuota(account.id, options)]))
+  if (results.length > 0) {
+    await updateQuotaCache((current) => {
+      for (const [id, quota] of results) {
+        const previous = current.accounts[id] ?? {}
+        // A fresh reading replaces a recorded exhaustion of a group that now
+        // reports quota again.
+        const exhausted = { ...(previous.exhausted ?? {}) }
+        for (const window of quota.windows) {
+          if (window.remainingPercent > 0 && exhausted[window.group]) {
+            const stillZero = quota.windows.some((w) => w.group === window.group && w.remainingPercent <= 0)
+            if (!stillZero) delete exhausted[window.group]
+          }
+        }
+        current.accounts[id] = { ...quota, exhausted }
+      }
+      return current
+    })
+  }
+  return { accounts, cache: await readQuotaCache() }
+}
+
+/** Parse "Resets in 2h26m1s" (and similar) from an agy quota error. */
+export function parseResetDelay(message) {
+  const match = /resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(String(message || ""))
+  if (!match) return undefined
+  let ms = 0
+  for (const [, value, unit] of match[1].matchAll(/(\d+)\s*([dhms])/gi)) {
+    ms += Number(value) * { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 }[unit.toLowerCase()]
+  }
+  return ms > 0 ? ms : undefined
+}
+
+/** Record that `id` ran out of quota for `model`'s group. */
+export async function markExhausted(id, model, message) {
+  // A plain rate limit is short-lived; a quota without a stated reset is
+  // retried after an hour (a fresh /quota reading clears it sooner).
+  const delay = parseResetDelay(message) ?? (/quota/i.test(String(message || "")) ? 60 * 60 * 1000 : 2 * 60 * 1000)
+  const until = Date.now() + delay
+  await updateQuotaCache((current) => {
+    const entry = current.accounts[id] ?? { ok: true, windows: [], fetchedAt: 0 }
+    const groups = (entry.windows ?? []).map((window) => window.group).filter((group) => groupMatchesModel(group, model))
+    const exhausted = { ...(entry.exhausted ?? {}) }
+    const keys = groups.length > 0 ? [...new Set(groups)] : [`model:${groupKeyForModel(model)}`]
+    for (const key of keys) exhausted[key] = until
+    current.accounts[id] = { ...entry, exhausted }
+    return current
+  })
+}
+
+function groupKeyForModel(model) {
+  return /^(claude|gpt|o\d)/i.test(String(model || "")) ? "claude-gpt" : "gemini"
+}
+
+/** Whether cached data says `id` can serve `model` now. Unknown counts as yes. */
+export function accountAvailable(entry, model, now = Date.now()) {
+  if (!entry) return true
+  for (const [group, until] of Object.entries(entry.exhausted ?? {})) {
+    if (typeof until !== "number" || until <= now) continue
+    if (group === `model:${groupKeyForModel(model)}` || groupMatchesModel(group, model)) return false
+  }
+  if (entry.needsAuth) return false
+  for (const window of entry.windows ?? []) {
+    if (!groupMatchesModel(window.group, model)) continue
+    if (window.remainingPercent <= 0 && (!window.resetAt || window.resetAt > now)) return false
+  }
+  return true
+}
+
+/**
+ * Pick the account for a new agy turn. Keeps the current account while it has
+ * quota for the model; otherwise the first other enabled account that has.
+ * Returns undefined when no account is known to have quota.
+ */
+export async function chooseAccount(model, options = {}) {
+  const accounts = (await listAccounts()).filter((account) => !account.disabled)
+  const cache = await readQuotaCache()
+  const exclude = new Set(options.exclude ?? [])
+  const current = options.current ?? cache.active
+  const ordered = [
+    ...accounts.filter((account) => account.id === current),
+    ...accounts.filter((account) => account.id !== current),
+  ].filter((account) => !exclude.has(account.id))
+  return ordered.find((account) => accountAvailable(cache.accounts[account.id], model))
+}
+
+export async function setActiveAccount(id) {
+  const cache = await readQuotaCache()
+  if (cache.active === id) return
+  await updateQuotaCache((current) => ({ ...current, active: id }))
+}
+
+// ---------------------------------------------------------------- sign-in
+
+const SHIM = `#!/bin/sh
+# Installed by opencode-agy-agent: agy opens its sign-in page through this
+# script; it only records the URL so OpenCode can show it to the user.
+if [ -n "$AGY_AGENT_URL_FILE" ]; then printf '%s\\n' "$1" >> "$AGY_AGENT_URL_FILE"; fi
+`
+
+async function ensureShim() {
+  const dir = join(dataRoot(), "shim")
+  await mkdir(dir, { recursive: true })
+  const opener = join(dir, "xdg-open")
+  let current = ""
+  try {
+    current = await readFile(opener, "utf8")
+  } catch {}
+  if (current !== SHIM) await writeFile(opener, SHIM, { mode: 0o755 })
+  for (const name of ["x-www-browser", "www-browser", "sensible-browser", "open"]) {
+    await symlink("xdg-open", join(dir, name)).catch(() => {})
+  }
+  return dir
+}
+
+function newAccountId() {
+  return `acct-${randomBytes(4).toString("hex")}`
+}
+
+async function emailFromLogs(home) {
+  const dir = join(home, ".gemini", "antigravity-cli", "log")
+  let names = []
+  try {
+    names = (await readdir(dir)).sort().reverse()
+  } catch {
+    return undefined
+  }
+  for (const name of names) {
+    let text = ""
+    try {
+      text = await readFile(join(dir, name), "utf8")
+    } catch {
+      continue
+    }
+    const matches = [...text.matchAll(/authenticated successfully as ([^\s,]+@[^\s,]+)/g)]
+    if (matches.length > 0) return matches[matches.length - 1][1]
+  }
+  return undefined
+}
+
+/**
+ * Start signing in a new account. agy runs the whole OAuth flow with its own
+ * loopback redirect; this returns the URL to open and a promise for the new
+ * account. `submit(redirectUrl)` forwards a pasted redirect URL to agy's own
+ * loopback listener when the browser could not reach it.
+ */
+export async function startLogin(options = {}) {
+  const binary = options.binary || process.env.AGY_BIN || "agy"
+  const id = newAccountId()
+  const home = await prepareHome(id)
+  const shim = await ensureShim()
+  const urlFile = join(dataRoot(), "accounts", id, "login-url.txt")
+  await rm(urlFile, { force: true })
+  const env = {
+    ...process.env,
+    ...accountEnv(id),
+    PATH: `${shim}${process.env.PATH ? `:${process.env.PATH}` : ""}`,
+    BROWSER: join(shim, "xdg-open"),
+    AGY_AGENT_URL_FILE: urlFile,
+  }
+  const child = spawn(binary, ["acp", "--stdio"], { cwd: home, env, stdio: ["pipe", "pipe", "pipe"] })
+  let buffer = ""
+  const pending = new Map()
+  let nextId = 0
+  let exited = false
+  const send = (method, params) =>
+    new Promise((resolveCall, rejectCall) => {
+      const rid = ++nextId
+      pending.set(rid, { resolve: resolveCall, reject: rejectCall })
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: rid, method, params }) + "\n")
+    })
+  child.stdout.setEncoding("utf8")
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk
+    let index
+    while ((index = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, index).trim()
+      buffer = buffer.slice(index + 1)
+      if (!line) continue
+      let message
+      try {
+        message = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (message.id !== undefined && !message.method && pending.has(message.id)) {
+        const call = pending.get(message.id)
+        pending.delete(message.id)
+        if (message.error) call.reject(new Error(message.error.message || "agy sign-in failed"))
+        else call.resolve(message.result)
+      } else if (message.id !== undefined && message.method) {
+        // No tools run during sign-in; refuse anything agy asks.
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "not supported" } }) + "\n")
+      }
+    }
+  })
+  child.stderr.resume()
+  const exit = new Promise((resolveExit) => {
+    child.on("close", () => {
+      exited = true
+      for (const call of pending.values()) call.reject(new Error("agy stopped before the sign-in finished."))
+      pending.clear()
+      resolveExit()
+    })
+    child.on("error", (error) => {
+      exited = true
+      for (const call of pending.values()) call.reject(error)
+      pending.clear()
+      resolveExit()
+    })
+  })
+  const stop = async () => {
+    if (!exited) {
+      try {
+        child.stdin.end()
+        child.kill("SIGTERM")
+      } catch {}
+    }
+    await Promise.race([exit, new Promise((r) => setTimeout(r, 2000).unref?.())])
+  }
+  const abandon = async () => {
+    await stop()
+    await rm(join(accountsDir(), id), { recursive: true, force: true })
+  }
+
+  let authenticated
+  try {
+    await send("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: "opencode-agy-agent", version: "0.2.0" },
+    })
+    authenticated = send("authenticate", { methodId: options.methodId || "oauth-personal" })
+    authenticated.catch(() => {})
+  } catch (error) {
+    await abandon()
+    throw error
+  }
+
+  // Wait for agy to open its sign-in page through the shim.
+  let url
+  const deadline = Date.now() + 30_000
+  while (!url && Date.now() < deadline && !exited) {
+    try {
+      const text = await readFile(urlFile, "utf8")
+      url = text.split("\n").map((line) => line.trim()).find((line) => /^https:\/\//.test(line))
+    } catch {}
+    if (!url) await new Promise((r) => setTimeout(r, 200))
+  }
+  if (!url) {
+    await abandon()
+    throw new Error("agy did not start a sign-in. Is `agy` installed and up to date?")
+  }
+  let redirect
+  try {
+    redirect = new URL(new URL(url).searchParams.get("redirect_uri") || "")
+  } catch {}
+
+  const timeout = new Promise((_, rejectTimeout) => {
+    const timer = setTimeout(() => rejectTimeout(new Error("The Antigravity sign-in timed out.")), options.timeoutMs ?? LOGIN_TIMEOUT_MS)
+    timer.unref?.()
+  })
+  const done = (async () => {
+    try {
+      const result = await Promise.race([authenticated, timeout])
+      await stop()
+      const email = await emailFromLogs(home)
+      // Signing in the same Google account again replaces the older entry.
+      const replaced = email ? (await readRegistry()).accounts.filter((account) => account.email === email) : []
+      await updateRegistry((registry) => ({
+        ...registry,
+        accounts: [
+          ...registry.accounts.filter((account) => account.id !== id && !replaced.some((old) => old.id === account.id)),
+          { id, email, addedAt: Date.now() },
+        ],
+      }))
+      for (const old of replaced) await rm(join(accountsDir(), old.id), { recursive: true, force: true })
+      await rm(urlFile, { force: true })
+      const tier = result?._meta?.antigravity?.tier?.name
+      return { id, email, tier }
+    } catch (error) {
+      await abandon()
+      throw error
+    }
+  })()
+
+  const submit = async (pasted) => {
+    let target
+    try {
+      target = new URL(String(pasted).trim())
+    } catch {
+      throw new Error("Paste the full address from the browser's address bar.")
+    }
+    if (!redirect || target.host !== redirect.host || target.pathname !== redirect.pathname) {
+      throw new Error("That address is not this sign-in's callback.")
+    }
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(target.hostname)) {
+      throw new Error("That address is not a local sign-in callback.")
+    }
+    const response = await fetch(target, { redirect: "manual" })
+    if (response.status >= 400) throw new Error(`agy refused the sign-in callback (HTTP ${response.status}).`)
+  }
+
+  return { id, url, done, submit, cancel: abandon }
+}
+
+/** Forget an added account: removes its HOME, including agy's sign-in there. */
+export async function removeAccount(id) {
+  if (!validId(id) || id === SYSTEM_ACCOUNT) throw new Error("The system sign-in cannot be removed here; use `agy` itself.")
+  const dir = join(accountsDir(), id)
+  if (!resolve(dir).startsWith(resolve(accountsDir()) + sep)) throw new Error("Refusing to remove outside the account store.")
+  await rm(dir, { recursive: true, force: true })
+  await updateRegistry((registry) => ({ ...registry, accounts: registry.accounts.filter((account) => account.id !== id) }))
+  await updateQuotaCache((current) => {
+    delete current.accounts[id]
+    if (current.active === id) current.active = SYSTEM_ACCOUNT
+    return current
+  })
+}
+
+export async function setAccountEnabled(id, enabled) {
+  if (id === SYSTEM_ACCOUNT) {
+    await updateRegistry((registry) => ({ ...registry, useSystem: enabled }))
+    return
+  }
+  await updateRegistry((registry) => ({
+    ...registry,
+    accounts: registry.accounts.map((account) => (account.id === id ? { ...account, disabled: !enabled } : account)),
+  }))
+}
+
+/** Usage windows in OpenChamber's quota wire shape (usage.read data). */
+export async function openChamberUsage(options = {}) {
+  const { accounts, cache } = await refreshQuotas(options)
+  const windows = {}
+  const errors = []
+  let count = 0
+  const active = accounts.find((account) => account.id === cache.active) ?? accounts[0]
+  const ordered = active ? [active, ...accounts.filter((account) => account !== active)] : accounts
+  const multiple = ordered.length > 1
+  for (const account of ordered) {
+    const entry = cache.accounts[account.id]
+    if (!entry) continue
+    if (!entry.ok) {
+      errors.push(`${account.label}: ${entry.error ?? "no data"}`)
+      continue
+    }
+    for (const window of entry.windows) {
+      if (count >= 32) break
+      const prefix = multiple ? `${account.id === active?.id ? "● " : ""}${account.label} · ` : ""
+      const name = `${prefix}${groupShortName(window.group)} ${window.kind}`.slice(0, 128)
+      windows[name] = {
+        usedPercent: Math.round((100 - window.remainingPercent) * 100) / 100,
+        windowSeconds: window.windowSeconds ?? null,
+        resetAt: window.resetAt ?? null,
+        valueLabel: `${window.remainingPercent}% left`,
+      }
+      count++
+    }
+  }
+  const usable = accounts.filter((account) => cache.accounts[account.id]?.ok).length
+  if (count === 0) {
+    return {
+      ok: false,
+      configured: true,
+      error: (errors.join("; ") || "No Antigravity quota available yet.").slice(0, 2000),
+      planLabel: null,
+      usage: null,
+    }
+  }
+  return {
+    ok: true,
+    configured: true,
+    planLabel: multiple ? `${active?.label ?? "agy"} (${usable}/${accounts.length} accounts)` : (active?.label ?? null),
+    usage: { windows },
+  }
+}

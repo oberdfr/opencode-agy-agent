@@ -402,12 +402,16 @@ export class AgyProcess {
     try {
       for (;;) {
         if (turn.error) throw turn.error
-        if (turn.parked) return "tools"
-        if (turn.result) {
-          if (this.active === turn) this.active = undefined
-          return turn.result
-        }
+        // Deliver queued events first: a result or a park can arrive in the
+        // same chunk as the text and tool steps that came before it.
         const event = turn.events.shift()
+        if (!event) {
+          if (turn.parked) return "tools"
+          if (turn.result) {
+            if (this.active === turn) this.active = undefined
+            return turn.result
+          }
+        }
         if (event) {
           turn.onEvent?.(event)
           if (event.event === "result") {

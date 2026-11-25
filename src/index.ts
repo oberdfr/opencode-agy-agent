@@ -8,7 +8,9 @@
 
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
 import { fileURLToPath } from "node:url"
+import type { Credential } from "@opencode/schema/credential"
 import { classifyAgyFailure } from "./agy.js"
+import { refreshQuotas, removeAccount, startLogin } from "./accounts-core.mjs"
 import { cleanupAgentFiles, hostContext, type SystemPartLike } from "./host.js"
 import { sharedGateway, type AgyToolGateway } from "./gateway.js"
 import { ensureMcpServer } from "./gemini.js"
@@ -22,6 +24,8 @@ const CACHE_KEY = "catalog"
 const CACHE_TTL = 24 * 60 * 60 * 1000
 const REFRESH_CHECK = 6 * 60 * 60 * 1000
 const LOGIN_URL = "https://antigravity.google/docs/cli/using"
+const ACCOUNT_METHOD = "agy-account"
+const ACCOUNT_REFERENCE_EXPIRES = 4_102_444_800_000
 
 interface CatalogCache {
   at: number
@@ -105,6 +109,54 @@ export default Plugin.define({
           id: "agy-login",
           type: "external",
           label: "Run `agy` in a terminal and sign in",
+        },
+      })
+      // Extra accounts for automatic switching when one runs out of quota.
+      // agy runs the whole Google sign-in itself, in that account's own
+      // HOME; the credential OpenCode stores is only a reference to it.
+      editor.method.update({
+        integrationID: INTEGRATION_ID,
+        method: {
+          id: ACCOUNT_METHOD,
+          type: "oauth",
+          label: "Add another Antigravity account (auto-switch on quota)",
+        },
+        authorize: async () => {
+          const settings = await readSettings(ctx)
+          const login = await startLogin({ binary: settings.binary })
+          const callback = login.done.then(
+            (account): Credential.OAuth => ({
+              type: "oauth",
+              methodID: Integration.MethodID.make(ACCOUNT_METHOD),
+              access: `agy-account:${account.id}`,
+              refresh: account.id,
+              // Not a token: agy refreshes its own sign-in. Never expires here.
+              expires: ACCOUNT_REFERENCE_EXPIRES,
+              metadata: { accountID: account.id, email: account.email, tier: account.tier },
+            }),
+          )
+          callback.then(
+            () => refreshQuotas({ binary: settings.binary, force: true }).catch(() => {}),
+            () => {},
+          )
+          return {
+            url: login.url,
+            instructions:
+              "Sign in with the Google account to add. Antigravity CLI completes the sign-in on this machine and keeps it in a separate profile.",
+            expiresAt: Date.now() + 10 * 60 * 1000,
+            mode: "auto",
+            callback,
+            submit: login.submit,
+          }
+        },
+        refresh: async (credential) => credential,
+        revoke: async (credential) => {
+          const id = credential.metadata?.accountID
+          if (typeof id === "string") await removeAccount(id)
+        },
+        label: (credential) => {
+          const email = credential.metadata?.email
+          return typeof email === "string" ? email : undefined
         },
       })
     })

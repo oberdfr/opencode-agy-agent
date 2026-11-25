@@ -84,14 +84,14 @@ describe("custom agent prompt", () => {
     expect(text).toContain("Working directory: /tmp/project")
     expect(text).toContain("call_mcp_tool")
     expect(text).toContain(`ServerName: "${MCP_SERVER}"`)
-    expect(text).toContain("### `shell`")
+    expect(text).toContain("<tool name=\"shell\">")
   })
 
   test("native-prompt mode lists the tools and how to reach them", () => {
     const text = body({ nativePrompt: true })
     expect(text).toContain("call_mcp_tool")
     expect(text).toContain(`ServerName: "${MCP_SERVER}"`)
-    expect(text).toContain("### `shell`")
+    expect(text).toContain("<tool name=\"shell\">")
     expect(text).not.toContain("You are OpenCode, the best coding agent.")
   })
 

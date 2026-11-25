@@ -120,8 +120,35 @@ The tool gateway is a localhost listener with a random token, **one per OpenCode
 | --- | --- | --- |
 | `~/.gemini/config/mcp_config.json` | Stable `opencode` MCP entry. A one-time backup is written as `mcp_config.json.agy-agent-backup`. | Kept by design; remove manually on uninstall. |
 | `~/.gemini/config/agents/opencode-agy-*.md` | Per-session custom agent (system prompt and tool catalog); short-lived `opencode-agy-util-*` agents for titles/compaction. Mode `0600`, marker inside the file. | Removed on `session.deleted`/session end; stale marked files older than 24h are removed on startup. |
+| `~/.local/share/opencode-agy-agent/accounts.json`, `quota.json` | Added accounts (id, email) and the last quota reading per account. No secrets. | `agy-accounts remove <id>`. |
+| `~/.local/share/opencode-agy-agent/accounts/<id>/home` | HOME of an added account; agy keeps that account's sign-in here. Links back to `~/.gemini/config`, conversations, brain and settings. | Removed with the account. |
 
-No OAuth tokens or credentials are copied or read.
+No OAuth tokens or credentials are copied, read or written by the plugin.
+
+## Multiple accounts and quota
+
+The account `agy` is signed in to (the "system" account) is always used first. You can add more Google accounts; when the current one runs out of quota for the selected model, the turn continues on the next account that has quota, **in the same agy conversation**, without an error in OpenCode.
+
+Add an account:
+
+- **OpenChamber / OpenCode:** connect the *Antigravity (agy)* integration and choose **Add another Antigravity account**. A Google sign-in opens; agy completes it on this machine. Removing that connection removes the account.
+- **Terminal:** `node bin/agy-accounts.mjs add` (also `list`, `remove <id>`, `disable <id>`, `enable <id>`, `use <id>`).
+
+How it works, and why it survives agy updates:
+
+- Each added account runs agy with its own `HOME` and with the D-Bus session bus disabled, so agy cannot see the shared system keyring and stores that account's sign-in in its own file storage. agy runs the sign-in itself (`agy acp` → `authenticate`, Google's loopback redirect); the plugin only shows the URL. It relies only on documented behavior: HOME, the keyring fallback, `agy acp`, and `agy -p /quota`.
+- The account HOME links to the shared Antigravity data (`~/.gemini/config`, conversations, brain, settings), so `--conversation <id>` resumes the same conversation under another account.
+- Quota comes from agy's read-only `/quota` command (one record per line: group, window, remaining %, reset time), read per account at most every 10 minutes while you work, and after a quota error.
+- On `Individual quota reached` (or any quota / rate-limit error) the account is marked out of quota for that model group (Gemini, or Claude/GPT) until the reset time in the error, and the next account takes the turn. If nothing was shown yet, the request is sent again with a short note; otherwise agy is told to continue where it stopped.
+
+### Quota in OpenChamber
+
+`openchamber-extension/` is an OpenChamber usage extension (`ext-agy`) that reports every account's windows (5-hour and weekly, per group). Install it once from **Settings → Extensions → install from path** (choose that folder) and allow its `service` capability, or:
+
+```bash
+curl -X POST -H 'content-type: application/json' --data "{\"path\":\"$PWD/openchamber-extension\"}" http://127.0.0.1:<openchamber-port>/api/guests
+curl -X PUT -H 'content-type: application/json' --data '{"granted":["service"]}' http://127.0.0.1:<openchamber-port>/api/guests/agy/capabilities
+```
 
 ## Configuration
 

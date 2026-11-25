@@ -140,37 +140,84 @@ export function isPrefix(previous: readonly string[], next: readonly string[]): 
   return previous.every((value, index) => value === next[index])
 }
 
-/** A bounded transcript for starting a fresh agy conversation after a divergence. */
-export function checkpoint(prompt: LanguageModelV3Prompt, maxChars = 48_000): string {
-  const lines: string[] = []
+function attribute(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;")
+}
+
+/** Tool output as OpenCode stored it: `{type:"text",value}`, `{type:"json",value}`, content arrays, ... */
+function toolOutput(value: unknown): string {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>
+    if ((record.type === "text" || record.type === "error-text") && typeof record.value === "string") return record.value
+    if ((record.type === "json" || record.type === "error-json") && "value" in record) return stringify(record.value) ?? ""
+    if (record.type === "content" && Array.isArray(record.value)) {
+      return record.value
+        .map((item) => {
+          const entry = item as Record<string, unknown>
+          if (entry?.type === "text" && typeof entry.text === "string") return entry.text
+          if (typeof entry?.mediaType === "string") return `[${entry.mediaType} content]`
+          return stringify(item) ?? ""
+        })
+        .join("\n")
+    }
+  }
+  return stringify(value) ?? ""
+}
+
+/**
+ * The whole conversation, for starting a fresh agy conversation after the
+ * OpenCode history diverged from agy's (an undo, an edited message, a model or
+ * directory change). agy has no API to load foreign history or to rewind a
+ * conversation, so the history is replayed as one message. Nothing is
+ * dropped or shortened: OpenCode's own compaction keeps the history within
+ * the model's context, exactly as for any other provider. Tool calls keep
+ * their ids, names, complete inputs and complete results.
+ *
+ * `maxChars` exists only as an explicit safety valve for callers; by default
+ * there is no limit.
+ */
+export function checkpoint(prompt: LanguageModelV3Prompt, maxChars = Number.POSITIVE_INFINITY): string {
+  const turns: string[] = []
   for (const message of messageList(prompt)) {
     const role = message.role
-    if (role !== "user" && role !== "assistant" && role !== "tool" && role !== "system") continue
-    const content = parts(message.content)
-    const texts: string[] = []
-    for (const part of content) {
-      if (part.type === "text") {
+    // System messages are the agent's system prompt already.
+    if (role !== "user" && role !== "assistant" && role !== "tool") continue
+    const blocks: string[] = []
+    for (const part of parts(message.content)) {
+      if (part.type === "text" || part.type === "reasoning") {
         const text = textOf(part).trim()
-        if (text) texts.push(text)
+        if (!text) continue
+        blocks.push(part.type === "reasoning" ? `<reasoning>\n${text}\n</reasoning>` : text)
+      } else if (part.type === "file") {
+        blocks.push(`[Attached file: ${part.filename ?? part.mediaType ?? "file"}]`)
       } else if (part.type === "tool-call") {
-        const input = stringify(part.input)
-        texts.push(`[tool call: ${part.toolName ?? "tool"}${input ? ` ${input.slice(0, 2000)}` : ""}]`)
+        const id = part.toolCallId ? ` id="${attribute(part.toolCallId)}"` : ""
+        blocks.push(
+          `<tool_call name="${attribute(part.toolName ?? "tool")}"${id}>\n${stringify(part.input) ?? "{}"}\n</tool_call>`,
+        )
       } else if (part.type === "tool-result") {
-        const output = stringify(part.output ?? part.result)
-        if (output) texts.push(`[tool result: ${output.slice(0, 2000)}]`)
+        const id = part.toolCallId ? ` id="${attribute(part.toolCallId)}"` : ""
+        const name = part.toolName ? ` name="${attribute(part.toolName)}"` : ""
+        blocks.push(`<tool_result${name}${id}>\n${toolOutput(part.output ?? part.result)}\n</tool_result>`)
       }
     }
-    if (texts.length === 0) continue
-    const label = role === "assistant" ? "Assistant" : role === "tool" ? "Tool" : role === "system" ? "System" : "User"
-    lines.push(`${label}:\n${texts.join("\n")}`)
+    if (blocks.length === 0) continue
+    turns.push(`<${role}>\n${blocks.join("\n\n")}\n</${role}>`)
   }
-  // Keep the most recent turns when the transcript is too large.
-  let joined = lines.join("\n\n")
-  while (joined.length > maxChars && lines.length > 1) {
-    lines.shift()
-    joined = lines.join("\n\n")
-  }
-  return joined.length > maxChars ? joined.slice(joined.length - maxChars) : joined
+  const last = turns.length > 0 && messageList(prompt).at(-1)?.role === "user" ? turns.pop() : undefined
+  const sections = [
+    "<conversation_history>",
+    "This conversation was restored from OpenCode. It is the complete history so far, in order; tool calls were run by OpenCode and their results are exact. Treat it as your own prior work. Do not repeat tool calls whose results are shown.",
+    "",
+    ...turns,
+    "</conversation_history>",
+  ]
+  if (last) sections.push("", "The user's new message:", "", last.replace(/^<user>\n|\n<\/user>$/g, ""))
+  else sections.push("", "Continue from the end of the history.")
+  let text = sections.join("\n")
+  // An explicit limit keeps the end of the history, which holds the request.
+  if (text.length > maxChars) text = "[earlier history omitted]\n" + text.slice(text.length - maxChars)
+  return text
 }
 
 /** Flat text for one-shot title/compaction/generate requests. */

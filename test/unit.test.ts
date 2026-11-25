@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { agyArgs, classifyAgyFailure, userMessage } from "../src/agy.ts"
-import { instructionsFromSystem } from "../src/host.ts"
+import { instructionsFromSystem, toolCatalog } from "../src/host.ts"
 import { FALLBACK_MODELS, groupModels } from "../src/models.ts"
 import { checkpoint, isPrefix } from "../src/prompt.ts"
+import { accountAvailable, parseQuota, parseResetDelay } from "../src/accounts-core.mjs"
 
 describe("model catalog", () => {
   test("groups effort slugs into variants", () => {
@@ -89,14 +90,69 @@ describe("prompt helpers", () => {
     expect(isPrefix(["a"], ["b"])).toBe(false)
   })
 
-  test("checkpoint keeps recent transcript and truncates", () => {
+  test("checkpoint replays the whole history without shortening anything", () => {
+    const big = "x".repeat(120_000)
     const prompt = [
-      { role: "user", content: [{ type: "text", text: "one" }] },
-      { role: "assistant", content: [{ type: "text", text: "two" }] },
+      { role: "system", content: "system prompt" },
+      { role: "user", content: [{ type: "text", text: "first request" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "two" },
+          { type: "tool-call", toolCallId: "call_1", toolName: "read", input: { path: "/a", note: big } },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", toolCallId: "call_1", toolName: "read", output: { type: "text", value: big + "END" } },
+        ],
+      },
+      { role: "user", content: [{ type: "text", text: "new request" }] },
     ]
-    const text = checkpoint(prompt as never, 1000)
-    expect(text).toContain("User:\none")
-    expect(text).toContain("Assistant:\ntwo")
+    const text = checkpoint(prompt as never)
+    expect(text).not.toContain("system prompt")
+    expect(text).toContain("first request")
+    expect(text).toContain('<tool_call name="read" id="call_1">')
+    expect(text).toContain(big + "END")
+    expect(text.length).toBeGreaterThan(240_000)
+    // The new message comes after the history, not inside it.
+    expect(text.indexOf("new request")).toBeGreaterThan(text.indexOf("</conversation_history>"))
+  })
+
+  test("tool catalog keeps full descriptions and schemas", () => {
+    const description = "d".repeat(10_000) + " LAST"
+    const properties = Object.fromEntries(
+      Array.from({ length: 400 }, (_, i) => [`field${i}`, { type: "string", description: `f${i}` }]),
+    )
+    const text = toolCatalog([
+      { type: "function", name: "edit", description, inputSchema: { type: "object", properties } },
+    ] as never)
+    expect(text).toContain(" LAST")
+    expect(text).toContain('"field399"')
+    expect(text).not.toContain("...")
+  })
+
+  test("quota output from agy /quota is parsed into windows", () => {
+    const windows = parseQuota(
+      "Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-02T02:51:32Z\n" +
+        "Claude and GPT models\tFive Hour Limit Remaining\t0%\t2026-11-25T17:49:13Z\nnoise\n",
+    )
+    expect(windows).toHaveLength(2)
+    expect(windows[0]).toMatchObject({ group: "Gemini Models", kind: "weekly", remainingPercent: 100 })
+    expect(windows[1]).toMatchObject({ kind: "5h", windowSeconds: 18_000, remainingPercent: 0 })
+    expect(accountAvailable({ ok: true, windows, fetchedAt: 0 }, "gemini-4-neon-high", Date.parse("2026-11-25T12:00:00Z"))).toBe(true)
+    expect(accountAvailable({ ok: true, windows, fetchedAt: 0 }, "claude-opus-5-5-high", Date.parse("2026-11-25T12:00:00Z"))).toBe(false)
+    // After the reset time the window no longer blocks the account.
+    expect(accountAvailable({ ok: true, windows, fetchedAt: 0 }, "claude-opus-5-5-high", Date.parse("2026-11-26T00:00:00Z"))).toBe(true)
+  })
+
+  test("quota errors carry their reset delay", () => {
+    expect(parseResetDelay("Individual quota reached. Please upgrade. Resets in 2h26m1s.")).toBe(
+      (2 * 3600 + 26 * 60 + 1) * 1000,
+    )
+    expect(parseResetDelay("rate limited")).toBeUndefined()
+    expect(classifyAgyFailure("Individual quota reached. Resets in 2h").code).toBe("agy.quota")
   })
 
   test("host instructions skip the base prompt and date/environment sources", () => {

@@ -24,7 +24,9 @@ permissions, step boundaries, session continuity, titles, and cleanup.
 | Idle | 5 min; `idle()` on `session.execution.*` for parked turns | 5 min; same events arm the timer for parked turns | Yes |
 | Titles / compaction / generate | Utility call: request's system messages as system prompt, no tools | Throwaway agy process with an isolated, tool-less agent whose prompt is the request's system messages | Yes |
 | Retry | Disabled | Disabled | Yes |
-| Continuity | Claude session id + transcript checkpoints/forks | agy conversation id + user-message prefix; bounded transcript checkpoint on divergence | Normal turns yes; no native fork |
+| Continuity | Claude session id + transcript checkpoints/forks | agy conversation id + user-message prefix; complete transcript replay (no limits) on divergence | Normal turns yes; no native fork/rewind |
+| Accounts | One `claude` login | System `agy` login plus any number of added accounts; automatic switch on quota, same conversation | Beyond Claude Agent |
+| Quota in OpenChamber | Built-in Claude usage provider | `ext-agy` usage extension reading agy's own `/quota` for every account | Yes |
 | Reasoning text | Summarized thinking shown | agy only reports `thinking_tokens` | No (agy limitation) |
 | Cleanup | Registry, idle, `session.deleted`, reaper | Same, plus agent-file removal and a 30-min parked-turn reaper | Yes |
 
@@ -46,10 +48,11 @@ permissions, step boundaries, session continuity, titles, and cleanup.
 4. A call emits a normal OpenCode tool call, ends the step with `tool-calls`,
    and parks agy. OpenCode runs the tool with its own permission prompts; the
    next request releases the waiting MCP call and agy continues the same turn.
-5. The prompt always explains `call_mcp_tool` and lists the tools with their
-   schemas. agy sometimes also registers the tools natively as
-   `mcp_opencode_<tool>` (eager loading races server startup, so it cannot be
-   relied on); both routes reach the gateway.
+5. The prompt explains `call_mcp_tool` and carries the complete tool catalog
+   (full descriptions and JSON schemas, never shortened). For a custom agent,
+   agy 1.5.x exposes MCP tools only through `call_mcp_tool` and lists none of
+   them; see "Native tool definitions" below. If a future agy also declares
+   them as `mcp_opencode_<tool>`, both routes reach the gateway.
 
 ## Remaining differences
 
@@ -59,12 +62,31 @@ permissions, step boundaries, session continuity, titles, and cleanup.
    matches Claude's behavior more closely, so OpenCode's own base prompt is used
    in its place. `nativePrompt: true` restores Antigravity's prompt (and its
    ambient skills).
-2. **Tool catalog in the prompt.** Claude sends tools as native definitions.
-   agy's eager registration is unreliable, so the catalog is also in the prompt.
-   Token cost is similar to sending tool schemas.
+2. **Native tool definitions.** Claude sends tools as native definitions. In
+   agy 1.5.13 that is possible only without isolation. Measured with
+   `agy acp --stdio` and a session MCP server:
+   - default agent (no `--agent`): all tools declared natively as
+     `mcp_<server>_<tool>`, `call_mcp_tool` absent; but Antigravity's own
+     `read_file`, `write_file`, `edit_file`, `run_command`, `search_web`,
+     subagent and swarm tools are declared too and run outside OpenCode;
+   - any custom agent (with or without `excludeDefaultComponents`, with
+     `mcpServers: [{name, eager: true, enabledTools: [...]}]`, on the first
+     or a later turn): MCP tools only through `call_mcp_tool`, none listed;
+   - `session/new` with `disableBuiltInTools` (top level or under
+     `_meta.antigravity`): ignored; `permissions.deny` rules (`command(*)`,
+     ...) in the settings file: ignored by `agy acp`; answering `deny` to an
+     ACP permission request ends the whole turn.
+   So isolation keeps the `call_mcp_tool` route and the prompt carries the
+   complete catalog. It is content-addressed and stable between turns, so it
+   is served from agy's prompt cache after the first turn.
 3. **Reasoning text.** Not exposed by agy.
-4. **Native fork.** No agy transcript fork API; edited/undone history starts a
-   fresh agy conversation from a bounded checkpoint.
+4. **Native fork/rewind.** agy's `/rewind` is an interactive TUI picker and
+   ACP has no rewind or fork method, so an undo or edit cannot cut agy's own
+   conversation. The new conversation gets the complete OpenCode history:
+   every turn, tool call id, full tool input and full tool result, in order;
+   nothing is dropped or shortened (OpenCode's compaction bounds it, as for
+   other providers). The first turn after an undo misses agy's prompt cache
+   for the history; later turns hit it again.
 5. **Harness tools.** `call_mcp_tool`, `list_resources`, `read_resource` and
    `manage_task` remain; they are not work tools and their steps are hidden.
 6. **Usage.** Approximated from per-response step usage and the turn result.
@@ -73,9 +95,18 @@ permissions, step boundaries, session continuity, titles, and cleanup.
 
 ## Verification
 
-- `tsc --noEmit` clean; 21 Bun tests pass (agent files, prompt structure,
-  utility prompt, tool-result conversion, gateway HTTP round trip, shared
-  gateway, `mcp_config.json` migration and foreign-entry refusal).
+- `tsc --noEmit` clean; 26 Bun tests pass, 40 runs in a row (agent files,
+  prompt structure, full tool catalog, full history replay, `/quota`
+  parsing, quota-switch end to end with a stand-in `agy`, account HOME
+  links, utility prompt, tool-result conversion, gateway HTTP round trip,
+  shared gateway, `mcp_config.json` migration and foreign-entry refusal).
+- Live: `opencode run --standalone` → OpenCode `shell` ran `echo LIVE_42`.
+- Live: `ext-agy` registered in OpenChamber; `/api/quota/ext-agy` returned
+  the four windows from `agy -p /quota`.
+- Live: a conversation created under the real HOME was loaded and recalled
+  under a different HOME that links the shared conversations directory.
+- Live: a new-account sign-in starts agy's own Google sign-in with a
+  `localhost` loopback redirect; cancelling removes the account HOME.
 - Live, isolated mode:
   - `shell` executed by OpenCode (`providerExecuted: false`), step `tool-calls`,
     exact file content returned.

@@ -1,0 +1,21 @@
+{
+  "name": "openchamber-agy-quota",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Reports Antigravity CLI (agy) quota for every account opencode-agy-agent uses",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": { "openchamber": ">=2.8.0" },
+    "contributes": {
+      "panel": { "id": "agy", "name": "Antigravity CLI", "icon": "pulse" },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "provides": ["quota"],
+        "permissions": { "exec": ["agy"] }
+      },
+      "quota": { "providers": [] }
+    }
+  }
+}

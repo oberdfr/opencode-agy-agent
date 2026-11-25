@@ -13,12 +13,12 @@
  *     the agy equivalent of Claude's `settingSources: []`, `skills: []`,
  *     `tools: []`: without it, every installed Antigravity plugin skill and
  *     rule leaks into the session.
- *   - OpenCode's tools arrive as native tools through the eager `opencode` MCP
- *     server (`mcp_opencode_<tool>`), like Claude's `mcp__opencode__<tool>`.
+ *   - OpenCode's tools come from the `opencode` MCP server. For a custom agent
+ *     agy exposes them only through `call_mcp_tool` and lists none of them,
+ *     so the agent body carries the complete tool catalog (see toolAccess).
  *
- * `nativePrompt: true` keeps Antigravity's own prompt instead. agy then loads
- * MCP tools lazily (through `call_mcp_tool`) and the ambient skills return, so
- * that mode lists the OpenCode tools in the prompt.
+ * `nativePrompt: true` keeps Antigravity's own prompt instead; the ambient
+ * skills then return.
  */
 
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
@@ -61,8 +61,6 @@ const UTILITY_FALLBACK = "You are a text generation helper. Return only the requ
 // The date changes daily; a changed agent body restarts the process, so it is
 // left out as Claude Agent leaves it to Claude Code.
 const OMIT_SOURCES = new Set(["core/date", "core/environment"])
-const MAX_DESCRIPTION = 2_000
-const MAX_SCHEMA = 8_000
 
 function instructionSources(part: SystemPartLike): Array<{ key?: string; text: string }> | undefined {
   if (!part.metadata || typeof part.metadata !== "object") return undefined
@@ -132,31 +130,33 @@ function hostBlock(input: {
   return lines.join("\n")
 }
 
-function compactJson(value: unknown, max: number): string {
+function compactJson(value: unknown): string {
   let text: string | undefined
   try {
     text = JSON.stringify(value)
   } catch {
     text = String(value)
   }
-  if (text === undefined) text = "{}"
-  return text.length > max ? text.slice(0, max) + "..." : text
+  return text === undefined ? "{}" : text
 }
 
-/** A compact catalog of the OpenCode tools, for the native-prompt mode only. */
+/**
+ * The OpenCode tools, complete. agy gives an isolated custom agent no list of
+ * its MCP tools (only `call_mcp_tool`), so this catalog is the model's tool
+ * definition: descriptions and input schemas are never shortened. The body
+ * is content-addressed and stable between turns, so agy's prompt cache keeps
+ * it.
+ */
 export function toolCatalog(tools: readonly LanguageModelV3FunctionTool[]): string {
   if (tools.length === 0) return "No OpenCode tools are available for this turn."
   return tools
     .map((tool) => {
-      const description = (tool.description ?? "").trim().replace(/\s+/g, " ")
+      const description = (tool.description ?? "").trim()
       return [
-        `### \`${tool.name}\``,
-        description
-          ? description.length > MAX_DESCRIPTION
-            ? description.slice(0, MAX_DESCRIPTION) + "..."
-            : description
-          : "(no description)",
-        `Input schema: \`${compactJson(tool.inputSchema, MAX_SCHEMA)}\``,
+        `<tool name="${tool.name}">`,
+        description || "(no description)",
+        `<input_schema>${compactJson(tool.inputSchema)}</input_schema>`,
+        "</tool>",
       ].join("\n")
     })
     .join("\n\n")
@@ -174,19 +174,23 @@ export interface AgentBodyInput {
 }
 
 /**
- * How to reach the OpenCode tools. agy registers eager MCP tools as native
- * `mcp_<server>_<tool>` tools only some of the time (it races server startup),
- * so the lazy `call_mcp_tool` route and the catalog are always given; both
- * routes reach the same gateway.
+ * How to reach the OpenCode tools. agy (1.5.x) registers MCP tools as native
+ * `mcp_<server>_<tool>` declarations only for its default agent; a custom
+ * agent, which is the only way to drop Antigravity's own tools and skills,
+ * always gets them through `call_mcp_tool`. Both routes reach the same
+ * gateway, so a direct declaration is used when a future agy offers one.
  */
 function toolAccess(serverName: string, tools: readonly LanguageModelV3FunctionTool[]): string {
   return [
     "# OpenCode tools",
     "Antigravity's own file, shell, edit, browser, and subagent tools are not available in this session. All work goes through the OpenCode tools below, which OpenCode runs with its own permissions.",
     `Call one with \`call_mcp_tool\`: \`ServerName: "${serverName}"\`, \`ToolName\` set to the tool's name, and \`Arguments\` a JSON object matching its input schema. If the tool is also offered directly as \`mcp_${serverName}_<name>\`, calling it that way is the same.`,
-    `Example: \`{"ServerName":"${serverName}","ToolName":"shell","Arguments":{"command":"ls"}}\`. Make the call; do not describe it instead.`,
+    `Example: \`{"ServerName":"${serverName}","ToolName":"shell","Arguments":{"command":"ls"}}\`. Make the call; do not describe it instead. Several independent calls can be made in parallel.`,
+    "Each tool below is complete: its full description and its JSON input schema.",
     "",
+    "<opencode_tools>",
     toolCatalog(tools),
+    "</opencode_tools>",
   ].join("\n")
 }
 
