@@ -174,10 +174,12 @@ export function checkpoint(prompt: LanguageModelV3Prompt, maxChars = 48_000): st
 }
 
 /** Flat text for one-shot title/compaction/generate requests. */
-export function flattenPrompt(prompt: LanguageModelV3Prompt, maxChars = 200_000): string {
+export function flattenPrompt(prompt: LanguageModelV3Prompt, maxChars = 200_000, skipSystem = false): string {
   const blocks: string[] = []
   for (const message of messageList(prompt)) {
     const role = message.role ?? "user"
+    // Utility calls carry the system messages in the agent file instead.
+    if (skipSystem && role === "system") continue
     for (const part of parts(message.content)) {
       if (part.type === "text") {
         const text = textOf(part).trim()

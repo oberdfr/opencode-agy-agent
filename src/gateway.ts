@@ -57,7 +57,10 @@ interface Session {
 }
 
 const MAX_BODY = 32 * 1024 * 1024
-const CALL_TIMEOUT = 30 * 60 * 1000
+// Matches the MCP entry's timeoutSeconds. Claude Agent clears MCP_TOOL_TIMEOUT for
+// the same reason: subagents and permission prompts can run for a long time.
+export const CALL_TIMEOUT_SECONDS = 24 * 60 * 60
+const CALL_TIMEOUT = CALL_TIMEOUT_SECONDS * 1000
 const PARK_DELAY = 15
 
 function json(res: ServerResponse, status: number, value: unknown): void {
@@ -202,6 +205,9 @@ export class AgyToolGateway {
       server.close()
       throw new Error("The agy tool gateway did not bind to a local port.")
     }
+    // The gateway lives as long as the server process; it must not keep the
+    // process alive by itself.
+    server.unref()
     this.server = server
     this._url = `http://127.0.0.1:${address.port}`
     this._token = token
@@ -389,5 +395,33 @@ export class AgyToolGateway {
       return
     }
     json(res, 404, { error: "Not found" })
+  }
+}
+
+const SHARED = Symbol.for("opencode-agy-agent.gateway.v2")
+
+/**
+ * The gateway for this server process. OpenCode runs one plugin instance per
+ * project location and replaces instances on reload, while agy processes keep
+ * the gateway address they were started with. A per-instance gateway would be
+ * closed under a running agy process; this one is shared and never closed by an
+ * instance's cleanup, like Claude Agent's process-wide session registry.
+ */
+export async function sharedGateway(): Promise<AgyToolGateway> {
+  const store = globalThis as unknown as Record<symbol, Promise<AgyToolGateway> | undefined>
+  let pending = store[SHARED]
+  if (!pending) {
+    pending = (async () => {
+      const gateway = new AgyToolGateway()
+      await gateway.start()
+      return gateway
+    })()
+    store[SHARED] = pending
+  }
+  try {
+    return await pending
+  } catch (error) {
+    if (store[SHARED] === pending) store[SHARED] = undefined
+    throw error
   }
 }

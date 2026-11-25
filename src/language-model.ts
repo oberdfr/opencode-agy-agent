@@ -116,6 +116,8 @@ export class AgyLanguageModel implements LanguageModelV3 {
     const model =
       typeof providerOptions.agyModel === "string" ? providerOptions.agyModel : this.modelId
     const host = typeof providerOptions.agyHost === "string" ? providerOptions.agyHost : ""
+    const base = typeof providerOptions.agyBase === "string" ? providerOptions.agyBase : ""
+    const environment = typeof providerOptions.agyEnvironment === "string" ? providerOptions.agyEnvironment : ""
     const role = typeof providerOptions.agyRole === "string" ? providerOptions.agyRole : ""
     const instructions =
       typeof providerOptions.agyInstructions === "string" ? providerOptions.agyInstructions : ""
@@ -294,8 +296,10 @@ export class AgyLanguageModel implements LanguageModelV3 {
               directory,
               host,
               agentID,
+              base,
               role,
               instructions,
+              environment,
               plan,
               tools,
               kind,

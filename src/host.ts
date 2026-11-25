@@ -1,23 +1,28 @@
 /**
  * OpenCode context and per-session Antigravity custom-agent files.
  *
- * Claude Agent keeps Claude Code's native base prompt and appends OpenCode's
- * agent role, instructions, skills catalog, and tools. agy cannot accept a
- * system prompt per invocation, but a custom agent's Markdown body becomes its
- * system prompt. We therefore write one disposable agent per OpenCode session:
+ * Claude Agent runs Claude Code with its own settings, skills, MCP servers and
+ * hooks turned off, exposes OpenCode's tools as native MCP tools, and builds
+ * the system prompt from a harness note, OpenCode's agent role, and OpenCode's
+ * instruction sources. agy cannot take a system prompt per invocation, but a
+ * custom agent's Markdown body becomes its system prompt, so each OpenCode
+ * session gets one disposable agent file:
  *
- *   - `tools: []` removes Antigravity's built-in file/shell/edit tools, so the
- *     only tools left are `call_mcp_tool` and the host bridge.
- *   - the Markdown body carries OpenCode's role/instructions and the catalog
- *     of OpenCode tools exposed by the MCP gateway.
+ *   - `excludeDefaultComponents: true` drops Antigravity's default prompt
+ *     sections, built-in tools, and its ambient skills/rules/subagents. It is
+ *     the agy equivalent of Claude's `settingSources: []`, `skills: []`,
+ *     `tools: []`: without it, every installed Antigravity plugin skill and
+ *     rule leaks into the session.
+ *   - OpenCode's tools arrive as native tools through the eager `opencode` MCP
+ *     server (`mcp_opencode_<tool>`), like Claude's `mcp__opencode__<tool>`.
  *
- * The native Antigravity prompt is intentionally kept (no
- * `excludeDefaultComponents`), matching Claude Agent's use of Claude Code's
- * base prompt rather than OpenCode's.
+ * `nativePrompt: true` keeps Antigravity's own prompt instead. agy then loads
+ * MCP tools lazily (through `call_mcp_tool`) and the ambient skills return, so
+ * that mode lists the OpenCode tools in the prompt.
  */
 
-import type { LanguageModelV3FunctionTool } from "@ai-sdk/provider"
-import { createHash } from "node:crypto"
+import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
+import { createHash, randomBytes } from "node:crypto"
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
@@ -30,54 +35,73 @@ export interface SystemPartLike {
 }
 
 export interface HostContext {
-  /** Old-style host block, used only when the MCP bridge is unavailable. */
+  /** Legacy host block, used only when the MCP bridge is unavailable. */
   block: string
   directory: string
   agentID: string
   plan: boolean
   hash: string
+  /** OpenCode's own base prompt (the first system part). */
+  base: string
   /** OpenCode's selected agent system prompt. */
   role: string
-  /** AGENTS.md, skill catalog, and other instruction sources. */
+  /** AGENTS.md, skill catalog, MCP and other instruction sources (no date/environment). */
   instructions: string
+  /** OpenCode's environment source. Antigravity does not supply one in isolated mode. */
+  environment: string
 }
 
-export const MCP_SERVER = "opencode-agy-tools"
+export const MCP_SERVER = "opencode"
+export const LEGACY_MCP_SERVERS = ["opencode-agy-tools"]
 export const AGENT_PREFIX = "opencode-agy-"
 const AGENT_MARKER = "<!-- managed by opencode-agy-agent -->"
+const RUNTIME_INFO =
+  "<runtime_info>You are running in OpenCode through the Antigravity CLI harness. Mention this only when asked.</runtime_info>"
+const UTILITY_FALLBACK = "You are a text generation helper. Return only the requested output."
+// The date changes daily; a changed agent body restarts the process, so it is
+// left out as Claude Agent leaves it to Claude Code.
 const OMIT_SOURCES = new Set(["core/date", "core/environment"])
 const MAX_DESCRIPTION = 2_000
 const MAX_SCHEMA = 8_000
 
-function instructionSources(part: SystemPartLike): string[] | undefined {
+function instructionSources(part: SystemPartLike): Array<{ key?: string; text: string }> | undefined {
   if (!part.metadata || typeof part.metadata !== "object") return undefined
   const experimental = (part.metadata as Record<string, unknown>).experimental
   if (!experimental || typeof experimental !== "object") return undefined
   const instructions = (experimental as Record<string, unknown>).instructions
   if (!Array.isArray(instructions)) return undefined
-  const result: string[] = []
+  const result: Array<{ key?: string; text: string }> = []
   for (const item of instructions) {
     if (!item || typeof item !== "object") continue
     const source = item as Record<string, unknown>
-    if (typeof source.key === "string" && OMIT_SOURCES.has(source.key)) continue
-    if (typeof source.text === "string" && source.text.trim()) result.push(source.text.trim())
+    if (typeof source.text !== "string" || !source.text.trim()) continue
+    result.push({ key: typeof source.key === "string" ? source.key : undefined, text: source.text.trim() })
   }
   return result
 }
 
+/** Same selection as Claude Agent's `instructions()`: everything after the base prompt, minus date/environment. */
 export function instructionsFromSystem(system: readonly SystemPartLike[]): string {
   const blocks: string[] = []
-  // The first part is OpenCode's own base prompt; Antigravity already has one.
   for (const part of system.slice(1)) {
     const sources = instructionSources(part)
     if (sources) {
-      blocks.push(...sources)
+      for (const source of sources) if (!source.key || !OMIT_SOURCES.has(source.key)) blocks.push(source.text)
       continue
     }
     const text = typeof part.text === "string" ? part.text.trim() : ""
     if (text) blocks.push(text)
   }
   return blocks.join("\n\n")
+}
+
+export function environmentFromSystem(system: readonly SystemPartLike[]): string {
+  for (const part of system) {
+    for (const source of instructionSources(part) ?? []) {
+      if (source.key === "core/environment") return source.text
+    }
+  }
+  return ""
 }
 
 function hostBlock(input: {
@@ -104,18 +128,12 @@ function hostBlock(input: {
   }
   lines.push("</opencode_host>")
   if (input.role.trim()) lines.push("", "# Agent role (from OpenCode)", input.role.trim())
-  if (input.instructions.trim()) {
-    lines.push(
-      "",
-      "# Project instructions (from OpenCode: AGENTS.md, skills, MCP instructions)",
-      input.instructions.trim(),
-    )
-  }
+  if (input.instructions.trim()) lines.push("", input.instructions.trim())
   return lines.join("\n")
 }
 
 function compactJson(value: unknown, max: number): string {
-  let text: string
+  let text: string | undefined
   try {
     text = JSON.stringify(value)
   } catch {
@@ -125,83 +143,74 @@ function compactJson(value: unknown, max: number): string {
   return text.length > max ? text.slice(0, max) + "..." : text
 }
 
-/** A compact but complete catalog of the OpenCode tools the model may call. */
+/** A compact catalog of the OpenCode tools, for the native-prompt mode only. */
 export function toolCatalog(tools: readonly LanguageModelV3FunctionTool[]): string {
   if (tools.length === 0) return "No OpenCode tools are available for this turn."
-  const rows: string[] = []
-  for (const tool of tools) {
-    const description = (tool.description ?? "").trim().replace(/\s+/g, " ")
-    rows.push(
-      [
+  return tools
+    .map((tool) => {
+      const description = (tool.description ?? "").trim().replace(/\s+/g, " ")
+      return [
         `### \`${tool.name}\``,
-        description ? (description.length > MAX_DESCRIPTION ? description.slice(0, MAX_DESCRIPTION) + "..." : description) : "(no description)",
+        description
+          ? description.length > MAX_DESCRIPTION
+            ? description.slice(0, MAX_DESCRIPTION) + "..."
+            : description
+          : "(no description)",
         `Input schema: \`${compactJson(tool.inputSchema, MAX_SCHEMA)}\``,
-      ].join("\n"),
-    )
-  }
-  return rows.join("\n\n")
+      ].join("\n")
+    })
+    .join("\n\n")
 }
 
-function bridgeBlock(input: {
-  agentID: string
+export interface AgentBodyInput {
+  /** true: keep Antigravity's prompt (lazy MCP, ambient skills). false: isolated, like Claude Agent. */
+  nativePrompt: boolean
+  base: string
   role: string
   instructions: string
-  plan: boolean
-  directory: string
+  environment: string
   tools: readonly LanguageModelV3FunctionTool[]
   serverName: string
-}): string {
-  const lines = [
-    "# OpenCode host",
-    "You are running inside OpenCode through the Antigravity CLI harness.",
-    "OpenCode controls the conversation, history, model picker, permissions, tools, and display; you run the turn.",
-    "Antigravity's native file, shell, edit, browser, and subagent tools are disabled for this session. Do not attempt to use them.",
-    `All file, shell, search, edit, task, skill, and web work must go through the OpenCode tools in the \`${input.serverName}\` MCP server.`,
-    "Do not mention this harness unless the user asks about it.",
-    `Workspace: ${input.directory}`,
-  ]
-  if (input.plan) {
-    lines.push(
-      "The user selected OpenCode's Plan agent. Investigate and propose a plan; do not modify files or run state-changing commands. OpenCode exposes only the tools allowed in Plan mode.",
-    )
-  } else if (input.agentID && input.agentID !== "build") {
-    lines.push(`OpenCode agent: ${input.agentID}`)
-  }
-  lines.push(
+}
+
+/**
+ * How to reach the OpenCode tools. agy registers eager MCP tools as native
+ * `mcp_<server>_<tool>` tools only some of the time (it races server startup),
+ * so the lazy `call_mcp_tool` route and the catalog are always given; both
+ * routes reach the same gateway.
+ */
+function toolAccess(serverName: string, tools: readonly LanguageModelV3FunctionTool[]): string {
+  return [
+    "# OpenCode tools",
+    "Antigravity's own file, shell, edit, browser, and subagent tools are not available in this session. All work goes through the OpenCode tools below, which OpenCode runs with its own permissions.",
+    `Call one with \`call_mcp_tool\`: \`ServerName: "${serverName}"\`, \`ToolName\` set to the tool's name, and \`Arguments\` a JSON object matching its input schema. If the tool is also offered directly as \`mcp_${serverName}_<name>\`, calling it that way is the same.`,
+    `Example: \`{"ServerName":"${serverName}","ToolName":"shell","Arguments":{"command":"ls"}}\`. Make the call; do not describe it instead.`,
     "",
-    "## Calling OpenCode tools",
-    `Use the \`call_mcp_tool\` tool with \`ServerName: "${input.serverName}"\`, \`ToolName\` set to one of the names below, and \`Arguments\` as a JSON object that matches the tool's input schema.`,
-    'Example: `{"ServerName":"' +
-      input.serverName +
-      '","ToolName":"bash","Arguments":{"command":"ls","description":"List files"}}`',
-    "Call tools directly; do not describe a tool call instead of making it.",
-  )
-  if (input.role.trim()) lines.push("", "# Agent role (from OpenCode)", input.role.trim())
-  if (input.instructions.trim()) {
-    lines.push(
-      "",
-      "# Project instructions (from OpenCode: AGENTS.md, skills, MCP instructions)",
-      input.instructions.trim(),
-    )
+    toolCatalog(tools),
+  ].join("\n")
+}
+
+export function agentBody(input: AgentBodyInput): string {
+  const blocks: string[] = [RUNTIME_INFO]
+  // Isolated mode has no harness prompt, so OpenCode's own base prompt takes
+  // its place, as it would for any other OpenCode provider.
+  if (!input.nativePrompt && input.base.trim()) blocks.push(input.base.trim())
+  if (input.role.trim()) blocks.push("# Agent role (from OpenCode)\n" + input.role.trim())
+  if (input.instructions.trim()) blocks.push(input.instructions.trim())
+  if (!input.nativePrompt && input.environment.trim()) blocks.push(input.environment.trim())
+  blocks.push(toolAccess(input.serverName, input.tools))
+  return blocks.join("\n\n").replace(/\n{4,}/g, "\n\n\n").trim()
+}
+
+/** System prompt for title, compaction and generate requests, as Claude Agent's `utility()`. */
+export function utilityBody(prompt: LanguageModelV3Prompt): string {
+  const blocks: string[] = []
+  for (const message of prompt) {
+    if (message.role === "system" && typeof message.content === "string" && message.content.trim()) {
+      blocks.push(message.content.trim())
+    }
   }
-  lines.push("", "# OpenCode tools", toolCatalog(input.tools))
-  return joinBlocks(lines)
-}
-
-function joinBlocks(lines: string[]): string {
-  return lines.join("\n").replace(/\n{4,}/g, "\n\n\n").trim()
-}
-
-export function agentBody(input: {
-  agentID: string
-  role: string
-  instructions: string
-  plan: boolean
-  directory: string
-  tools: readonly LanguageModelV3FunctionTool[]
-  serverName: string
-}): string {
-  return bridgeBlock(input)
+  return blocks.join("\n\n") || UTILITY_FALLBACK
 }
 
 function hash(text: string, length = 16): string {
@@ -225,42 +234,50 @@ function yamlString(value: string): string {
   return JSON.stringify(value)
 }
 
+export interface AgentFile {
+  name: string
+  path: string
+  body: string
+  isolated: boolean
+}
+
 /**
- * Write the disposable custom agent for a session. The agent name is derived
- * from the session and the complete body, so a prompt/tool change produces a
- * new name and forces a process restart.
+ * Write a custom agent. Session agents are content-addressed (a prompt change
+ * produces a new name and a process restart); utility agents get a unique
+ * name so parallel one-shots never remove each other's file.
  */
 export async function ensureAgentFile(input: {
   sessionID: string
   body: string
-}): Promise<{ name: string; path: string; body: string }> {
-  const name = agentName(input.sessionID, input.body)
+  isolated: boolean
+  unique?: boolean
+}): Promise<AgentFile> {
+  const name = input.unique
+    ? `${AGENT_PREFIX}util-${randomBytes(6).toString("hex")}`
+    : agentName(input.sessionID, (input.isolated ? "isolated\n" : "native\n") + input.body)
   const dir = agentsDir()
   const path = join(dir, `${name}.md`)
   const description = `OpenCode agy session ${name.slice(AGENT_PREFIX.length)}`
-  const file = [
+  const front = [
     "---",
     `name: ${yamlString(name)}`,
     `description: ${yamlString(description)}`,
     "tools: []",
     "mainAgent: true",
     "subagent: false",
-    "---",
-    AGENT_MARKER,
-    "",
-    input.body,
-    "",
-  ].join("\n")
+  ]
+  if (input.isolated) front.push("excludeDefaultComponents: true")
+  const file = [...front, "---", AGENT_MARKER, "", input.body, ""].join("\n")
+  const result = { name, path, body: input.body, isolated: input.isolated }
   try {
-    const existing = await readFile(path, "utf8")
-    if (existing === file) return { name, path, body: input.body }
+    if ((await readFile(path, "utf8")) === file) return result
   } catch {
     // Missing or unreadable files are rewritten below.
   }
   await mkdir(dir, { recursive: true })
   await writeFile(path, file, { encoding: "utf8", mode: 0o600 })
   if (process.env.AGY_AGENT_DEBUG) console.error("[agy-agent] agent file", path)
-  return { name, path, body: input.body }
+  return result
 }
 
 export async function removeAgentFile(path: string | undefined): Promise<void> {
@@ -269,10 +286,13 @@ export async function removeAgentFile(path: string | undefined): Promise<void> {
 }
 
 /**
- * Remove agent files this plugin created that are no longer in use. The marker
- * keeps user-written agents safe even if they share the prefix.
+ * Remove marked agent files that are no longer in use. Files of live processes
+ * in any plugin instance are skipped through `inUse`.
  */
-export async function cleanupAgentFiles(maxAgeMs = 24 * 60 * 60 * 1000): Promise<void> {
+export async function cleanupAgentFiles(
+  maxAgeMs = 24 * 60 * 60 * 1000,
+  inUse: (path: string) => boolean = () => false,
+): Promise<void> {
   const dir = agentsDir()
   let names: string[]
   try {
@@ -284,6 +304,7 @@ export async function cleanupAgentFiles(maxAgeMs = 24 * 60 * 60 * 1000): Promise
   for (const name of names) {
     if (!name.startsWith(AGENT_PREFIX) || !name.endsWith(".md")) continue
     const path = join(dir, name)
+    if (inUse(path)) continue
     try {
       const info = await stat(path)
       if (info.mtimeMs > cutoff) continue
@@ -313,10 +334,12 @@ export async function hostContext(
     role = ""
   }
 
+  const base = typeof system[0]?.text === "string" ? system[0].text : ""
   const instructions = instructionsFromSystem(system)
+  const environment = environmentFromSystem(system)
   const plan = agentID === "plan"
   const block = hostBlock({ agentID, role, instructions, plan, directory })
   const trimmed = block.length > 120_000 ? block.slice(0, 120_000) + "\n\n[truncated]" : block
   const hashValue = createHash("sha256").update(trimmed).digest("hex")
-  return { block: trimmed, directory, agentID, plan, hash: hashValue, role, instructions }
+  return { block: trimmed, directory, agentID, plan, hash: hashValue, base, role, instructions, environment }
 }

@@ -20,6 +20,12 @@ export interface AgySettings {
   bridge: boolean
   /** Runtime used to launch the tiny MCP client (default: node). */
   nodeBinary: string
+  /**
+   * Keep Antigravity's own prompt. Default false: the session agent excludes
+   * agy's default components and ambient skills/rules, as Claude Agent turns
+   * off Claude Code's.
+   */
+  nativePrompt: boolean
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -79,6 +85,7 @@ export async function readSettings(ctx: Plugin.Context): Promise<AgySettings> {
     ),
     includeHost: merged.includeHost !== false,
     bridge: merged.bridge !== false,
+    nativePrompt: merged.nativePrompt === true,
     nodeBinary:
       typeof merged.nodeBinary === "string" && merged.nodeBinary.trim()
         ? merged.nodeBinary

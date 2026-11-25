@@ -5,12 +5,25 @@
 // the MCP child inherits them too. The server forwards tool list/call requests
 // to the plugin's localhost gateway, which drives OpenCode's real tools.
 
+import { appendFileSync } from "node:fs"
 import readline from "node:readline"
 
+const debugFile = process.env.AGY_AGENT_DEBUG ? process.env.AGY_AGENT_MCP_LOG || "/tmp/opencode/agy-agent-mcp.log" : undefined
+function debug(...parts) {
+  if (!debugFile) return
+  try {
+    appendFileSync(debugFile, `${new Date().toISOString()} ${process.pid} ${parts.map((p) => (typeof p === "string" ? p : JSON.stringify(p))).join(" ")}\n`)
+  } catch {
+    // best effort
+  }
+}
+
+// Set only in agy processes the plugin started. Other agy sessions (including
+// the plugin's own tool-less utility runs) see this server with no tools.
 const gateway = process.env.OPENCODE_AGY_GATEWAY
 const token = process.env.OPENCODE_AGY_TOKEN
 const session = process.env.OPENCODE_AGY_SESSION
-const serverName = process.env.OPENCODE_AGY_SERVER || "opencode-agy-tools"
+const serverName = process.env.OPENCODE_AGY_SERVER || "opencode"
 const configured = Boolean(gateway && token && session)
 
 function send(message) {
@@ -89,6 +102,7 @@ rl.on("line", (line) => {
   }
   if (!message || typeof message !== "object") return
   const id = message.id
+  debug("<-", message.method ?? "response", configured ? "configured" : "unconfigured")
   if (message.method === "initialize") {
     result(id, {
       protocolVersion: message.params?.protocolVersion ?? "2024-11-05",
@@ -99,8 +113,14 @@ rl.on("line", (line) => {
   }
   if (message.method === "tools/list") {
     listTools().then(
-      (tools) => result(id, { tools }),
-      (error) => failure(id, error instanceof Error ? error.message : String(error)),
+      (tools) => {
+        debug("tools/list ->", tools.length, tools.map((tool) => tool.name))
+        result(id, { tools })
+      },
+      (error) => {
+        debug("tools/list failed", String(error?.message ?? error))
+        failure(id, error instanceof Error ? error.message : String(error))
+      },
     )
     return
   }

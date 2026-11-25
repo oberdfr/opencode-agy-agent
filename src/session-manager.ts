@@ -12,7 +12,7 @@
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin"
 import { AgyProcess, runAgyOnce, type AgyEvent, type AgyResult, type AgyUsage } from "./agy.js"
-import { MCP_SERVER, agentBody, ensureAgentFile, removeAgentFile } from "./host.js"
+import { MCP_SERVER, agentBody, ensureAgentFile, removeAgentFile, utilityBody } from "./host.js"
 import type { AgyToolGateway, ToolCall } from "./gateway.js"
 import { checkpoint, flattenPrompt, isPrefix, promptUserTexts } from "./prompt.js"
 import type { AgySettings } from "./settings.js"
@@ -69,8 +69,11 @@ export interface ModelRequest {
   /** Old host block, used only when the MCP bridge is unavailable. */
   host: string
   agentID: string
+  /** OpenCode's base prompt (first system part). */
+  base: string
   role: string
   instructions: string
+  environment: string
   plan: boolean
   tools: readonly LanguageModelV3FunctionTool[]
   kind: RequestKind
@@ -88,6 +91,8 @@ interface Entry {
   agentPath?: string
   reportedUsage?: AgyUsage
   parkedAt?: number
+  /** A model request is running for this session right now. */
+  active?: boolean
 }
 
 function mergePermissions(
@@ -130,7 +135,7 @@ function launchConfig(
     // OpenCode's Plan agent is enforced by the tools OpenCode exposes. Do not
     // also put agy into its own plan mode, which would duplicate the policy.
     mode: settings.mode,
-    agent: bridge ? agentName : settings.agent,
+    agent: agentName ?? (bridge ? undefined : settings.agent),
     settings: Object.keys(agySettings).length > 0 ? agySettings : undefined,
     conversation: conversationID,
     env: bridge && request.sessionID ? gateway.env(request.sessionID) : undefined,
@@ -151,6 +156,16 @@ export class AgyRunner {
   // the previous one started.
   private static readonly entries = new Map<string, Entry>()
   private static readonly locks = new Map<string, Promise<unknown>>()
+  // OpenCode runs one plugin instance per project location. Each instance may
+  // only stop the sessions it started; stopAll() on one location's dispose
+  // must not kill another location's warm agy processes.
+  private readonly owned = new Set<string>()
+
+  /** Agent files of live processes in any instance, kept by cleanupAgentFiles(). */
+  static agentPathInUse(path: string): boolean {
+    for (const entry of AgyRunner.entries.values()) if (entry.agentPath === path) return true
+    return false
+  }
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -246,18 +261,18 @@ export class AgyRunner {
 
     // Build the disposable custom agent only for a new conversation/step. A
     // continuation reuses the agent that the parked process is already running.
-    let agent: { name: string; path: string; body: string } | undefined
+    let agent: { name: string; path: string; body: string; isolated: boolean } | undefined
     if (!continuation) {
       const body = agentBody({
-        agentID: request.agentID,
+        nativePrompt: settings.nativePrompt,
+        base: request.base,
         role: settings.includeHost ? request.role : "",
         instructions: settings.includeHost ? request.instructions : "",
-        plan: request.plan,
-        directory: request.directory,
+        environment: request.environment,
         tools: request.tools,
         serverName: MCP_SERVER,
       })
-      agent = await ensureAgentFile({ sessionID, body })
+      agent = await ensureAgentFile({ sessionID, body, isolated: !settings.nativePrompt })
     }
 
     const launch = launchConfig(settings, request, conversationID, agent?.name, this.gateway, true)
@@ -291,7 +306,7 @@ export class AgyRunner {
     if (!entry) {
       // closeEntry() removed the previous agent file. The new process uses the
       // same content-addressed name, so write it again before spawning.
-      if (agent) agent = await ensureAgentFile({ sessionID, body: agent.body })
+      if (agent) agent = await ensureAgentFile({ sessionID, body: agent.body, isolated: agent.isolated })
       entry = {
         process: new AgyProcess(launch),
         configKey: key,
@@ -299,6 +314,7 @@ export class AgyRunner {
         agentPath: agent?.path,
       }
       AgyRunner.entries.set(sessionID, entry)
+      this.owned.add(sessionID)
     } else if (agent && entry.agentPath !== agent.path) {
       const oldPath = entry.agentPath
       entry.agentPath = agent.path
@@ -310,9 +326,11 @@ export class AgyRunner {
       entry.idle = undefined
     }
 
+    entry.active = true
+    const current = entry
     this.gateway.register(sessionID, request.tools, {
       emit: request.onToolCall ?? (() => {}),
-      park: () => entry!.process.park(),
+      park: () => current.process.park(),
     })
 
     try {
@@ -407,6 +425,8 @@ export class AgyRunner {
       await this.closeEntry(sessionID)
       entry = undefined
       throw error instanceof Error ? error : new Error(String(error))
+    } finally {
+      current.active = false
     }
   }
 
@@ -452,6 +472,7 @@ export class AgyRunner {
     if (!entry) {
       entry = { process: new AgyProcess(launch), configKey: key, lastUsed: Date.now() }
       AgyRunner.entries.set(sessionID, entry)
+      this.owned.add(sessionID)
     }
     entry.lastUsed = Date.now()
     if (entry.idle) {
@@ -511,21 +532,40 @@ export class AgyRunner {
     }
   }
 
+  /**
+   * Title, compaction and generate requests: a throwaway process, like Claude
+   * Agent's utility calls. With the bridge it runs an isolated agent with no
+   * tools whose system prompt is the request's own system messages, so agy's
+   * native tools, prompt and ambient skills never take part.
+   */
   private async runOnce(request: ModelRequest): Promise<RunOutput> {
     const settings = await this.settings()
-    const text = flattenPrompt(request.prompt)
+    const isolated = this.bridge
+    const text = flattenPrompt(request.prompt, undefined, isolated)
     if (!text.trim()) throw new Error("There is no text to send to Antigravity CLI.")
-    const launch = launchConfig(settings, request, undefined, undefined, this.gateway, false)
-    const { result, conversationID } = await runAgyOnce(launch, text, {
-      signal: request.signal,
-      timeoutMs: settings.timeoutMinutes * 60_000,
-      onEvent: request.onEvent,
-    })
-    return { kind: "result", result, usage: usageDelta(result.usage, undefined), conversationID }
+    const agent = isolated
+      ? await ensureAgentFile({
+          sessionID: request.sessionID ?? "utility",
+          body: utilityBody(request.prompt),
+          isolated: true,
+          unique: true,
+        })
+      : undefined
+    try {
+      const launch = launchConfig(settings, request, undefined, agent?.name, this.gateway, false)
+      const { result, conversationID } = await runAgyOnce(launch, text, {
+        signal: request.signal,
+        timeoutMs: settings.timeoutMinutes * 60_000,
+        onEvent: request.onEvent,
+      })
+      return { kind: "result", result, usage: usageDelta(result.usage, undefined), conversationID }
+    } finally {
+      await removeAgentFile(agent?.path)
+    }
   }
 
-  private armIdle(sessionID: string, entry: Entry, minutes: number): void {
-    if (entry.process.parked) return
+  private armIdle(sessionID: string, entry: Entry, minutes: number, force = false): void {
+    if (entry.process.parked && !force) return
     if (entry.idle) clearTimeout(entry.idle)
     entry.idle = setTimeout(
       () => {
@@ -545,6 +585,7 @@ export class AgyRunner {
     const entry = AgyRunner.entries.get(sessionID)
     if (!entry) return
     AgyRunner.entries.delete(sessionID)
+    this.owned.delete(sessionID)
     if (entry.idle) clearTimeout(entry.idle)
     this.gateway.clear(sessionID, "The OpenCode agy session stopped.")
     this.gateway.unregister(sessionID)
@@ -556,12 +597,26 @@ export class AgyRunner {
   }
 
   /**
+   * OpenCode stopped running the session (succeeded, failed or interrupted).
+   * A turn parked on a tool call has no idle timer, because subagents and
+   * permission prompts can outlast it; once OpenCode is no longer running the
+   * session, start it, as Claude Agent's `idle()` does.
+   */
+  async idle(sessionID: string): Promise<void> {
+    if (!this.owned.has(sessionID)) return
+    const entry = AgyRunner.entries.get(sessionID)
+    if (!entry?.process.parked || entry.active) return
+    const settings = await this.settings()
+    this.armIdle(sessionID, entry, settings.idleMinutes, true)
+  }
+
+  /**
    * Stop warm processes whose OpenCode session no longer exists. This backs up
    * the `session.deleted` event, which can be missed across a plugin reload.
    */
   async reap(): Promise<void> {
     for (const [sessionID, entry] of AgyRunner.entries) {
-      if (AgyRunner.entries.get(sessionID) !== entry) continue
+      if (!this.owned.has(sessionID) || AgyRunner.entries.get(sessionID) !== entry) continue
       try {
         await this.ctx.session.get({ sessionID })
       } catch {
@@ -583,8 +638,8 @@ export class AgyRunner {
   }
 
   async stopAll(): Promise<void> {
-    const ids = [...AgyRunner.entries.keys()]
+    const ids = [...this.owned]
     await Promise.all(ids.map((id) => this.closeEntry(id)))
-    AgyRunner.locks.clear()
+    for (const id of ids) AgyRunner.locks.delete(id)
   }
 }

@@ -7,11 +7,10 @@
  */
 
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
-import { spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { classifyAgyFailure } from "./agy.js"
 import { cleanupAgentFiles, hostContext, type SystemPartLike } from "./host.js"
-import { AgyToolGateway } from "./gateway.js"
+import { sharedGateway, type AgyToolGateway } from "./gateway.js"
 import { ensureMcpServer } from "./gemini.js"
 import { AgyLanguageModel, KIND_HEADER, SESSION_HEADER } from "./language-model.js"
 import { discoverModels, FALLBACK_MODELS, groupModels, type AgyModel, type RawModel } from "./models.js"
@@ -137,33 +136,27 @@ export default Plugin.define({
 
     const settings = await readSettings(ctx)
     const clientPath = fileURLToPath(new URL("./mcp-client.mjs", import.meta.url))
-    const gateway = new AgyToolGateway()
+    // One gateway per server process, shared by every location's instance and
+    // kept across reloads; see sharedGateway().
+    let gateway: AgyToolGateway | undefined
     let bridge = false
     if (settings.bridge) {
-      const runtime = spawnSync(settings.nodeBinary, ["--version"], { timeout: 5000, windowsHide: true })
-      if (runtime.error || runtime.status !== 0) {
-        console.error(
-          `[agy-agent] OpenCode tool bridge disabled: ${settings.nodeBinary} is not runnable. ` +
-            "Install Node.js or set nodeBinary.",
-        )
-      } else {
-        try {
-          await gateway.start()
-          const mcp = await ensureMcpServer({ clientPath, command: settings.nodeBinary })
-          bridge = gateway.available && mcp.ok
-          if (!mcp.ok) {
-            console.error("[agy-agent] OpenCode tool bridge disabled:", mcp.error)
-          }
-        } catch (error) {
-          console.error(
-            "[agy-agent] OpenCode tool bridge disabled:",
-            error instanceof Error ? error.message : error,
-          )
-        }
+      try {
+        gateway = await sharedGateway()
+        const mcp = await ensureMcpServer({ clientPath, command: settings.nodeBinary })
+        bridge = gateway.available && mcp.ok
+        if (!mcp.ok) console.error("[agy-agent] OpenCode tool bridge disabled:", mcp.error)
+      } catch (error) {
+        console.error("[agy-agent] OpenCode tool bridge disabled:", error instanceof Error ? error.message : error)
       }
     }
+    if (!gateway) {
+      // Never started: the runner only uses it in bridge mode.
+      const { AgyToolGateway: Gateway } = await import("./gateway.js")
+      gateway = new Gateway()
+    }
     const runner = new AgyRunner(ctx, store, () => readSettings(ctx), gateway, bridge)
-    void cleanupAgentFiles().catch(() => {})
+    void cleanupAgentFiles(undefined, AgyRunner.agentPathInUse).catch(() => {})
 
     await ctx.aisdk.hook(
       "sdk",
@@ -200,6 +193,8 @@ export default Plugin.define({
     const applyHost = async (event: HostEvent) => {
       const host = await hostContext(ctx, event.sessionID, event.agent, event.system)
       event.options.agyHost = host.block
+      event.options.agyBase = host.base
+      event.options.agyEnvironment = host.environment
       event.options.agyRole = host.role
       event.options.agyInstructions = host.instructions
       event.options.agyPlan = host.plan
@@ -291,11 +286,18 @@ export default Plugin.define({
     const events = new AbortController()
     const subscription = (async () => {
       for await (const event of ctx.event.subscribe({
-        types: ["session.deleted"],
+        types: [
+          "session.execution.succeeded",
+          "session.execution.failed",
+          "session.execution.interrupted",
+          "session.deleted",
+        ],
         signal: events.signal,
       })) {
-        if (event.type !== "session.deleted") continue
-        await runner.stopSession(event.data.sessionID)
+        const sessionID = (event.data as { sessionID?: string } | undefined)?.sessionID
+        if (!sessionID) continue
+        if (event.type === "session.deleted") await runner.stopSession(sessionID)
+        else await runner.idle(sessionID)
       }
     })().catch((error) => {
       if (!events.signal.aborted) {
@@ -312,8 +314,8 @@ export default Plugin.define({
       // Keep the global MCP entry: multiple OpenCode servers share it, and
       // removing it from one server would break another's warm sessions. The
       // client returns an empty tool list when agy was not launched by us.
-      await gateway.close()
-      await cleanupAgentFiles()
+      // The shared gateway stays up for other instances and their agy processes.
+      await cleanupAgentFiles(undefined, AgyRunner.agentPathInUse)
     }
   },
 })

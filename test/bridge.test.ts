@@ -14,8 +14,12 @@ import {
   agentName,
   cleanupAgentFiles,
   ensureAgentFile,
+  environmentFromSystem,
   MCP_SERVER,
+  utilityBody,
 } from "../src/host.ts"
+import { desiredEntry, ensureMcpServer } from "../src/gemini.ts"
+import { sharedGateway } from "../src/gateway.ts"
 
 const tools: LanguageModelV3FunctionTool[] = [
   {
@@ -38,11 +42,11 @@ const tools: LanguageModelV3FunctionTool[] = [
 
 function body(overrides: Partial<Parameters<typeof agentBody>[0]> = {}): string {
   return agentBody({
-    agentID: "build",
+    nativePrompt: false,
+    base: "You are OpenCode, the best coding agent.",
     role: "You are a senior engineer.",
     instructions: "Use tabs. Run the tests.",
-    plan: false,
-    directory: "/tmp/project",
+    environment: "<env>Working directory: /tmp/project</env>",
     tools,
     serverName: MCP_SERVER,
     ...overrides,
@@ -71,28 +75,48 @@ afterEach(async () => {
 })
 
 describe("custom agent prompt", () => {
-  test("carries the OpenCode instructions and the complete tool catalog", () => {
+  test("isolated mode mirrors Claude Agent: runtime note, base, role, instructions, OpenCode tools", () => {
     const text = body()
-    expect(text).toContain("# OpenCode host")
-    expect(text).toContain(MCP_SERVER)
-    expect(text).toContain("Antigravity's native file, shell, edit, browser, and subagent tools are disabled")
-    expect(text).toContain("You are a senior engineer.")
+    expect(text.startsWith("<runtime_info>")).toBe(true)
+    expect(text).toContain("You are OpenCode, the best coding agent.")
+    expect(text).toContain("# Agent role (from OpenCode)\nYou are a senior engineer.")
     expect(text).toContain("Use tabs. Run the tests.")
+    expect(text).toContain("Working directory: /tmp/project")
+    expect(text).toContain("call_mcp_tool")
+    expect(text).toContain(`ServerName: "${MCP_SERVER}"`)
     expect(text).toContain("### `shell`")
-    expect(text).toContain('"command"')
-    expect(text).toContain("### `skill`")
   })
 
-  test("repeats the Plan restriction in the host block", () => {
-    expect(body({ plan: true })).toContain("The user selected OpenCode's Plan agent")
+  test("native-prompt mode lists the tools and how to reach them", () => {
+    const text = body({ nativePrompt: true })
+    expect(text).toContain("call_mcp_tool")
+    expect(text).toContain(`ServerName: "${MCP_SERVER}"`)
+    expect(text).toContain("### `shell`")
+    expect(text).not.toContain("You are OpenCode, the best coding agent.")
+  })
+
+  test("utility prompt uses the request's system messages", () => {
+    expect(
+      utilityBody([
+        { role: "system", content: "Generate a title." },
+        { role: "user", content: [{ type: "text", text: "hi" }] },
+      ] as LanguageModelV3Prompt),
+    ).toBe("Generate a title.")
+    expect(utilityBody([] as LanguageModelV3Prompt)).toContain("text generation helper")
+  })
+
+  test("environment comes from OpenCode's core/environment source", () => {
+    const env = environmentFromSystem([
+      { text: "base" },
+      { text: "x", metadata: { experimental: { instructions: [{ key: "core/environment", text: "ENV" }] } } },
+    ])
+    expect(env).toBe("ENV")
   })
 
   test("agent name is deterministic and content-addressed", () => {
     const a = agentName("ses_1", "body-a")
-    const b = agentName("ses_1", "body-a")
-    const c = agentName("ses_1", "body-b")
-    expect(a).toBe(b)
-    expect(a).not.toBe(c)
+    expect(agentName("ses_1", "body-a")).toBe(a)
+    expect(agentName("ses_1", "body-b")).not.toBe(a)
     expect(a.startsWith("opencode-agy-")).toBe(true)
   })
 })
@@ -107,20 +131,29 @@ describe("agent files", () => {
       else process.env.ANTIGRAVITY_GEMINI_DIR = previous
     })
 
-    const agent = await ensureAgentFile({ sessionID: "ses_test", body: body() })
+    const agent = await ensureAgentFile({ sessionID: "ses_test", body: body(), isolated: true })
     const text = await readFile(agent.path, "utf8")
     expect(text).toContain("tools: []")
+    expect(text).toContain("excludeDefaultComponents: true")
     expect(text).toContain("mainAgent: true")
     expect(text).toContain("<!-- managed by opencode-agy-agent -->")
-    expect(text).toContain("# OpenCode host")
+    expect(text).toContain("<runtime_info>")
+
+    const native = await ensureAgentFile({ sessionID: "ses_test", body: body(), isolated: false })
+    expect(await readFile(native.path, "utf8")).not.toContain("excludeDefaultComponents")
+    expect(native.name).not.toBe(agent.name)
+    const util = await ensureAgentFile({ sessionID: "x", body: "b", isolated: true, unique: true })
+    const util2 = await ensureAgentFile({ sessionID: "x", body: "b", isolated: true, unique: true })
+    expect(util.name).not.toBe(util2.name)
 
     const agents = join(dir, "config", "agents")
     const userFile = join(agents, "opencode-agy-user.md")
     await writeFile(userFile, "---\nname: user\n---\nkeep me\n", "utf8")
 
-    await cleanupAgentFiles(0)
+    await cleanupAgentFiles(0, (path) => path === native.path)
     const remaining = await readdir(agents)
     expect(remaining).not.toContain(`${agent.name}.md`)
+    expect(remaining).toContain(`${native.name}.md`)
     expect(remaining).toContain("opencode-agy-user.md")
   })
 })
@@ -211,4 +244,53 @@ describe("gateway HTTP bridge", () => {
 
     expect(gateway.hasPending("session-1")).toBe(false)
   }, 15_000)
+})
+
+describe("shared gateway", () => {
+  test("every plugin instance gets the same live gateway", async () => {
+    const a = await sharedGateway()
+    const b = await sharedGateway()
+    expect(a).toBe(b)
+    const health = await fetch(`${a.url}/health`, { headers: { authorization: `Bearer ${a.token}` } })
+    expect(health.status).toBe(200)
+  })
+})
+
+describe("mcp_config.json entry", () => {
+  test("writes an eager opencode server, migrates the legacy entry, keeps others, refuses a foreign one", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agy-mcp-test-"))
+    const previous = process.env.ANTIGRAVITY_GEMINI_DIR
+    process.env.ANTIGRAVITY_GEMINI_DIR = dir
+    cleanups.push(async () => {
+      if (previous === undefined) delete process.env.ANTIGRAVITY_GEMINI_DIR
+      else process.env.ANTIGRAVITY_GEMINI_DIR = previous
+    })
+    const client = "/x/opencode-agy-agent/src/mcp-client.mjs"
+    const config = join(dir, "config", "mcp_config.json")
+    const { mkdir } = await import("node:fs/promises")
+    await mkdir(join(dir, "config"), { recursive: true })
+    await writeFile(
+      config,
+      JSON.stringify({
+        mcpServers: {
+          ghidra: { serverUrl: "https://example.invalid/mcp" },
+          "opencode-agy-tools": { command: "node", args: [client], disabled: false },
+        },
+      }),
+    )
+    const result = await ensureMcpServer({ clientPath: client, command: "node" })
+    expect(result.ok).toBe(true)
+    const written = JSON.parse(await readFile(config, "utf8"))
+    expect(Object.keys(written.mcpServers).sort()).toEqual(["ghidra", MCP_SERVER])
+    const entry = written.mcpServers[MCP_SERVER]
+    expect(entry.forceAllToolsEager).toBe(true)
+    expect(entry.timeoutSeconds).toBe(86400)
+    expect(entry.command.startsWith("/")).toBe(true)
+    expect(entry).toEqual(desiredEntry(client, entry.command))
+
+    await writeFile(config, JSON.stringify({ mcpServers: { [MCP_SERVER]: { command: "other", args: ["srv"] } } }))
+    const foreign = await ensureMcpServer({ clientPath: client, command: "node" })
+    expect(foreign.ok).toBe(false)
+    expect(JSON.parse(await readFile(config, "utf8")).mcpServers[MCP_SERVER].command).toBe("other")
+  })
 })
