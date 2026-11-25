@@ -307,7 +307,8 @@ export async function cleanupAgentFiles(
     if (inUse(path)) continue
     try {
       const info = await stat(path)
-      if (info.mtimeMs > cutoff) continue
+      // Filesystem mtimes can be slightly ahead of Date.now(); age 0 means any age.
+      if (maxAgeMs > 0 && info.mtimeMs > cutoff) continue
       const text = await readFile(path, "utf8")
       if (!text.includes(AGENT_MARKER)) continue
       await rm(path, { force: true })
