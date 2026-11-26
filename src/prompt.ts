@@ -164,19 +164,20 @@ function toolOutput(value: unknown): string {
   return stringify(value) ?? ""
 }
 
+const CHECKPOINT_HEADER =
+  "This conversation was restored from OpenCode. It is the complete history so far, in order; tool calls were run by OpenCode and their results are exact. Treat it as your own prior work. Do not repeat tool calls whose results are shown."
+
 /**
- * The whole conversation, for starting a fresh agy conversation after the
- * OpenCode history diverged from agy's (an undo, an edited message, a model or
- * directory change). agy has no API to load foreign history or to rewind a
- * conversation, so the history is replayed as one message. Nothing is
- * dropped or shortened: OpenCode's own compaction keeps the history within
- * the model's context, exactly as for any other provider. Tool calls keep
- * their ids, names, complete inputs and complete results.
- *
- * `maxChars` exists only as an explicit safety valve for callers; by default
- * there is no limit.
+ * Antigravity CLI truncates a single `<USER_REQUEST>` from the tail once it
+ * crosses ~24k tokens (`<truncated N bytes>`), which would cut off the recent
+ * turns and the user's new message at the end of a checkpoint. Keeping the
+ * inline replay under 48k characters (~14k–20k tokens even on dense JSON/code)
+ * guarantees the new request and recent turns arrive intact, while the full
+ * lossless transcript is saved to disk and referenced by path.
  */
-export function checkpoint(prompt: LanguageModelV3Prompt, maxChars = Number.POSITIVE_INFINITY): string {
+export const DEFAULT_CHECKPOINT_INLINE_CHARS = 48_000
+
+function serializeTurns(prompt: LanguageModelV3Prompt): { turns: string[]; last?: string } {
   const turns: string[] = []
   for (const message of messageList(prompt)) {
     const role = message.role
@@ -205,19 +206,123 @@ export function checkpoint(prompt: LanguageModelV3Prompt, maxChars = Number.POSI
     turns.push(`<${role}>\n${blocks.join("\n\n")}\n</${role}>`)
   }
   const last = turns.length > 0 && messageList(prompt).at(-1)?.role === "user" ? turns.pop() : undefined
+  return { turns, last }
+}
+
+function formatCheckpoint(turns: readonly string[], last?: string, note?: string): string {
   const sections = [
     "<conversation_history>",
-    "This conversation was restored from OpenCode. It is the complete history so far, in order; tool calls were run by OpenCode and their results are exact. Treat it as your own prior work. Do not repeat tool calls whose results are shown.",
+    CHECKPOINT_HEADER,
+    ...(note ? ["", note] : []),
     "",
     ...turns,
     "</conversation_history>",
   ]
   if (last) sections.push("", "The user's new message:", "", last.replace(/^<user>\n|\n<\/user>$/g, ""))
   else sections.push("", "Continue from the end of the history.")
-  let text = sections.join("\n")
+  return sections.join("\n")
+}
+
+/**
+ * The whole conversation, for starting a fresh agy conversation after the
+ * OpenCode history diverged from agy's (an undo, an edited message, a model or
+ * directory change). agy has no API to load foreign history or to rewind a
+ * conversation, so the history is replayed as one message. Nothing is
+ * dropped or shortened: OpenCode's own compaction keeps the history within
+ * the model's context, exactly as for any other provider. Tool calls keep
+ * their ids, names, complete inputs and complete results.
+ *
+ * `maxChars` exists only as an explicit safety valve for callers; by default
+ * there is no limit.
+ */
+export function checkpoint(prompt: LanguageModelV3Prompt, maxChars = Number.POSITIVE_INFINITY): string {
+  const { turns, last } = serializeTurns(prompt)
+  let text = formatCheckpoint(turns, last)
   // An explicit limit keeps the end of the history, which holds the request.
   if (text.length > maxChars) text = "[earlier history omitted]\n" + text.slice(text.length - maxChars)
   return text
+}
+
+async function saveTranscript(sessionID: string, transcript: string): Promise<string | undefined> {
+  const hash = createHash("sha256").update(transcript).digest("hex").slice(0, 16)
+  const safeSession = sessionID.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80)
+  const dir = join(MEDIA_ROOT, safeSession)
+  const path = join(dir, `history-${hash}.txt`)
+  try {
+    await mkdir(dir, { recursive: true })
+    await writeFile(path, transcript, "utf8")
+    return path
+  } catch {
+    return undefined
+  }
+}
+
+function extractCheckpointSummary(turn: string, maxChars: number): string | undefined {
+  const match = /<summary>[\s\S]*?<\/summary>/.exec(turn)
+  if (!match) return undefined
+  const summary = match[0]
+  return summary.length <= maxChars ? `<user>\n${summary}\n</user>` : undefined
+}
+
+/**
+ * Build a checkpoint message that fits safely inside agy's per-message
+ * `<USER_REQUEST>` budget so agy never tail-truncates the user's new message.
+ * When the full history fits, it is sent verbatim inline. Otherwise, the
+ * complete lossless transcript is written to a temp file and the inline
+ * message keeps any leading compaction summary, the most recent turns from
+ * the end, the file path to the full transcript, and the intact user request.
+ */
+export async function prepareCheckpoint(
+  prompt: LanguageModelV3Prompt,
+  sessionID: string,
+  maxInlineChars = DEFAULT_CHECKPOINT_INLINE_CHARS,
+): Promise<string> {
+  const { turns, last } = serializeTurns(prompt)
+  const full = formatCheckpoint(turns, last)
+  if (full.length <= maxInlineChars) return full
+
+  const fullHistory = turns.join("\n")
+  const savedPath = await saveTranscript(sessionID, fullHistory)
+  const pointer = savedPath
+    ? `[Earlier history omitted inline to stay under Antigravity CLI's per-message limit. The complete lossless transcript (${fullHistory.length.toLocaleString("en-US")} chars) is saved at ${savedPath}; use read if you need earlier messages or tool outputs.]`
+    : `[Earlier history omitted inline to stay under Antigravity CLI's per-message limit (${fullHistory.length.toLocaleString("en-US")} chars total).]`
+
+  const shell = formatCheckpoint([], last, pointer)
+  let budget = Math.max(0, maxInlineChars - shell.length)
+
+  // Keep a leading compaction summary when one is present and reasonably sized.
+  let summaryTurn: string | undefined
+  let startIndex = 0
+  if (turns.length > 1 && budget > 2_000) {
+    const candidate = extractCheckpointSummary(turns[0], Math.min(12_000, Math.floor(budget * 0.35)))
+    if (candidate) {
+      summaryTurn = candidate
+      budget -= candidate.length + 1
+      startIndex = 1
+    }
+  }
+
+  // Fill remaining budget from the most recent turns backwards.
+  const kept: string[] = []
+  for (let i = turns.length - 1; i >= startIndex; i--) {
+    const turn = turns[i]
+    const cost = turn.length + 1
+    if (cost <= budget) {
+      kept.push(turn)
+      budget -= cost
+      continue
+    }
+    // If nothing recent fit yet (e.g. a single huge tool result right before
+    // the new user message), keep its tail rather than dropping all context.
+    if (kept.length === 0 && budget > 500) {
+      kept.push(`[...truncated inline; see full transcript...]\n${turn.slice(-(budget - 48))}`)
+    }
+    break
+  }
+  kept.reverse()
+
+  const inlineTurns = summaryTurn ? [summaryTurn, ...kept] : kept
+  return formatCheckpoint(inlineTurns, last, pointer)
 }
 
 /** Flat text for one-shot title/compaction/generate requests. */

@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { agyArgs, classifyAgyFailure, userMessage } from "../src/agy.ts"
 import { instructionsFromSystem, toolCatalog } from "../src/host.ts"
 import { FALLBACK_MODELS, groupModels } from "../src/models.ts"
-import { checkpoint, isPrefix } from "../src/prompt.ts"
+import { readFile } from "node:fs/promises"
+import { checkpoint, isPrefix, prepareCheckpoint } from "../src/prompt.ts"
 import { accountAvailable, parseQuota, parseResetDelay } from "../src/accounts-core.mjs"
 import { finalUsage } from "../src/session-manager.ts"
 
@@ -119,6 +120,36 @@ describe("prompt helpers", () => {
     expect(text.length).toBeGreaterThan(240_000)
     // The new message comes after the history, not inside it.
     expect(text.indexOf("new request")).toBeGreaterThan(text.indexOf("</conversation_history>"))
+  })
+
+  test("prepareCheckpoint stays under agy's per-message limit, keeps new message & recent turns, saves full transcript", async () => {
+    const big = "x".repeat(80_000)
+    const prompt = [
+      {
+        role: "user",
+        content: [{ type: "text", text: "<conversation-checkpoint><summary>Key goal summary</summary><recent-context>" + big + "</recent-context></conversation-checkpoint>" }],
+      },
+      { role: "assistant", content: [{ type: "text", text: "middle verbose output " + big }] },
+      { role: "assistant", content: [{ type: "text", text: "MOST_RECENT_ASSISTANT_REPLY" }] },
+      { role: "user", content: [{ type: "text", text: "ACTUAL_NEW_USER_REQUEST" }] },
+    ]
+    const text = await prepareCheckpoint(prompt as never, "ses_test_spill", 10_000)
+    expect(text.length).toBeLessThanOrEqual(10_000)
+    expect(text).toContain("Key goal summary")
+    expect(text).toContain("MOST_RECENT_ASSISTANT_REPLY")
+    expect(text).toContain("ACTUAL_NEW_USER_REQUEST")
+    expect(text.indexOf("ACTUAL_NEW_USER_REQUEST")).toBeGreaterThan(text.indexOf("</conversation_history>"))
+    const pathMatch = /saved at ([^\s;]+)/.exec(text)
+    expect(pathMatch).not.toBeNull()
+    const saved = await readFile(pathMatch![1], "utf8")
+    expect(saved).toContain("middle verbose output " + big)
+    expect(saved).toContain("MOST_RECENT_ASSISTANT_REPLY")
+  })
+
+  test("parseQuota ignores epoch-0 placeholder reset timestamps", () => {
+    const windows = parseQuota("Claude and GPT models\tWeekly limit\t100%\t1970-01-01T00:00:00Z\nGemini Models\t5-hour limit\t95%\t2026-11-26T21:00:00Z\n")
+    expect(windows[0].resetAt).toBeUndefined()
+    expect(windows[1].resetAt).toBe(Date.parse("2026-11-26T21:00:00Z"))
   })
 
   test("tool catalog keeps full descriptions and schemas", () => {

@@ -24,7 +24,7 @@ import {
 } from "./accounts-core.mjs"
 import { MCP_SERVER, agentBody, ensureAgentFile, removeAgentFile, utilityBody } from "./host.js"
 import type { AgyToolGateway, ToolCall } from "./gateway.js"
-import { checkpoint, flattenPrompt, isPrefix, promptUserTexts } from "./prompt.js"
+import { DEFAULT_CHECKPOINT_INLINE_CHARS, flattenPrompt, isPrefix, prepareCheckpoint, promptUserTexts } from "./prompt.js"
 import type { AgySettings } from "./settings.js"
 import { SessionStore, type ConversationState } from "./state.js"
 import { isAbortError, stableStringify } from "./util.js"
@@ -329,14 +329,14 @@ export class AgyRunner {
         await this.closeEntry(sessionID)
         entry = undefined
         conversationID = undefined
-        text = checkpoint(request.prompt)
+        text = await prepareCheckpoint(request.prompt, sessionID)
       } else {
         const resolved = this.gateway.resolve(sessionID, request.prompt)
         if (resolved.resolved === 0) {
           this.gateway.clear(sessionID, "OpenCode did not provide a result for the pending tool call.")
           await this.closeEntry(sessionID)
           entry = undefined
-          text = checkpoint(request.prompt)
+          text = await prepareCheckpoint(request.prompt, sessionID)
         } else if (resolved.aborted) {
           this.gateway.clear(sessionID, "The OpenCode turn was cancelled.")
           await this.closeEntry(sessionID)
@@ -364,7 +364,7 @@ export class AgyRunner {
       text = resume
         ? users.slice(state!.users.length).join("\n\n")
         : users.length > 1
-          ? checkpoint(request.prompt)
+          ? await prepareCheckpoint(request.prompt, sessionID)
           : users[users.length - 1] ?? flattenPrompt(request.prompt)
     }
 
@@ -619,7 +619,10 @@ export class AgyRunner {
     if (resume) {
       text = users.slice(state!.users.length).join("\n\n")
     } else {
-      const body = users.length > 1 ? checkpoint(request.prompt) : users[users.length - 1] ?? flattenPrompt(request.prompt)
+      const body =
+        users.length > 1
+          ? await prepareCheckpoint(request.prompt, sessionID, Math.max(8_000, DEFAULT_CHECKPOINT_INLINE_CHARS - host.length))
+          : users[users.length - 1] ?? flattenPrompt(request.prompt)
       text = [host, body].filter(Boolean).join("\n\n")
     }
     if (!text.trim()) throw new Error("There is no text to send to Antigravity CLI.")

@@ -225,7 +225,7 @@ export function parseQuota(text) {
       kind: windowKind(label),
       windowSeconds: windowSeconds(label),
       remainingPercent: Math.max(0, Math.min(100, Number(match[1]))),
-      resetAt: Number.isFinite(resetAt) ? resetAt : undefined,
+      resetAt: Number.isFinite(resetAt) && resetAt > 0 ? resetAt : undefined,
     })
   }
   return windows
@@ -731,7 +731,7 @@ export async function openChamberUsage(options = {}) {
   const toWire = (window) => ({
     usedPercent: Math.round((100 - window.remainingPercent) * 100) / 100,
     windowSeconds: window.windowSeconds ?? null,
-    resetAt: window.resetAt ?? null,
+    resetAt: typeof window.resetAt === "number" && window.resetAt > 0 ? window.resetAt : null,
     valueLabel: `${window.remainingPercent}% left`,
   })
 

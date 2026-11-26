@@ -13,8 +13,8 @@ import { classifyAgyFailure } from "./agy.js"
 import {
   SYSTEM_ACCOUNT,
   accountEnv,
-  listAccounts,
   readQuotaCache,
+  readRegistry,
   refreshQuotas,
   removeAccount,
   setSelectedAccount,
@@ -129,7 +129,7 @@ export default Plugin.define({
             : undefined
         const id = metadata?.accountID
         if (typeof id === "string") {
-          const known = (await listAccounts()).some((account) => account.id === id)
+          const known = (await readRegistry()).accounts.some((account) => account.id === id)
           return known ? id : undefined
         }
         return SYSTEM_ACCOUNT
