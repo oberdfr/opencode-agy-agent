@@ -26,6 +26,7 @@ import { MCP_SERVER, agentBody, ensureAgentFile, removeAgentFile, utilityBody } 
 import type { AgyToolGateway, ToolCall } from "./gateway.js"
 import { DEFAULT_CHECKPOINT_INLINE_CHARS, flattenPrompt, isPrefix, prepareCheckpoint, promptUserTexts } from "./prompt.js"
 import type { AgySettings } from "./settings.js"
+import { ConversationSnapshots, conversationsDir } from "./snapshots.js"
 import { SessionStore, type ConversationState } from "./state.js"
 import { isAbortError, stableStringify } from "./util.js"
 
@@ -139,12 +140,13 @@ interface Entry {
   accountID: string
 }
 
-/** A transparent retry on another account after a quota failure. */
+/** A transparent retry on another account or fresh-conversation fallback. */
 interface Retry {
   accountID: string
   conversationID?: string
   text: string
   tried: string[]
+  freshFallback?: boolean
 }
 
 const MAX_ACCOUNT_RETRIES = 8
@@ -278,6 +280,8 @@ export class AgyRunner {
     private readonly bridge: boolean,
     /** The account selected in OpenCode/OpenChamber, when known. */
     private readonly selectedAccount: () => Promise<string | undefined> = async () => undefined,
+    private readonly snapshots: ConversationSnapshots = new ConversationSnapshots(),
+    private readonly resolveConversationsDir: (accountID: string) => string = conversationsDir,
   ) {}
 
   private async account(model: string, current: string | undefined, binary: string): Promise<string> {
@@ -313,13 +317,17 @@ export class AgyRunner {
     const pending = retry ? false : this.gateway.hasPending(sessionID)
 
     let entry = AgyRunner.entries.get(sessionID)
+    const previousAccount = entry?.accountID
     let continuation = false
+    let resumedSpeculative = false
     let text = ""
     let conversationID: string | undefined
+    let accountID: string | undefined
 
     if (retry) {
       conversationID = retry.conversationID
       text = retry.text
+      accountID = retry.accountID
     } else if (pending) {
       if (!entry || !entry.process.alive) {
         // The warm process died while a tool was running. There is no harness
@@ -349,23 +357,61 @@ export class AgyRunner {
         } else {
           continuation = true
           conversationID = entry.process.conversationID ?? state?.conversationID
+          accountID = entry.accountID
           entry.process.resume()
         }
       }
     } else {
-      const sameConversation =
-        state !== undefined &&
-        !state.interrupted &&
-        state.model === request.model &&
-        state.directory === request.directory &&
-        isPrefix(state.users, users)
-      const resume = sameConversation && users.length > (state?.users.length ?? 0)
-      conversationID = resume ? state!.conversationID : undefined
-      text = resume
-        ? users.slice(state!.users.length).join("\n\n")
-        : users.length > 1
-          ? await prepareCheckpoint(request.prompt, sessionID)
-          : users[users.length - 1] ?? flattenPrompt(request.prompt)
+      accountID = await this.account(request.model, previousAccount, settings.binary)
+      const sameDirectory = state !== undefined && state.directory === request.directory
+      const sameConversation = sameDirectory && !state.interrupted && isPrefix(state.users, users)
+      const resume = sameConversation && users.length > state!.users.length
+      if (resume) {
+        conversationID = state!.conversationID
+        text = users.slice(state!.users.length).join("\n\n")
+        // Switching model/effort on the same --conversation works natively in
+        // agy (including Gemini <-> Claude), preserving full history without
+        // replay. Mark speculative so any unexpected error before output falls
+        // back to prepareCheckpoint().
+        resumedSpeculative = state!.model !== request.model
+      } else if (sameDirectory && users.length > 1) {
+        // Undo, edit, regenerate, or post-abort retry: stop any warm agy
+        // process so SQLite releases the conversation files, then restore an
+        // opaque snapshot for the longest matching strict user-message prefix
+        // to preserve both history and prompt cache.
+        if (entry) {
+          const oldPath = this.agentPathFor(entry)
+          await this.closeEntry(sessionID)
+          await removeAgentFile(oldPath)
+          entry = undefined
+        }
+        const rewound = await this.snapshots.restorePrefix(
+          sessionID,
+          state!.conversationID,
+          users,
+          this.resolveConversationsDir(accountID),
+        )
+        if (rewound) {
+          conversationID = state!.conversationID
+          text = users.slice(rewound.prefixLength).join("\n\n")
+          resumedSpeculative = true
+          if (process.env.AGY_AGENT_DEBUG) {
+            console.error(
+              "[agy-agent] rewind",
+              JSON.stringify({ sessionID, conversationID, prefixLength: rewound.prefixLength, totalUsers: users.length }),
+            )
+          }
+        } else {
+          conversationID = undefined
+          text = await prepareCheckpoint(request.prompt, sessionID)
+        }
+      } else {
+        conversationID = undefined
+        text =
+          users.length > 1
+            ? await prepareCheckpoint(request.prompt, sessionID)
+            : users[users.length - 1] ?? flattenPrompt(request.prompt)
+      }
     }
 
     if (!continuation && !text.trim()) {
@@ -388,12 +434,7 @@ export class AgyRunner {
       agent = await ensureAgentFile({ sessionID, body, isolated: !settings.nativePrompt })
     }
 
-    const accountID =
-      continuation && entry
-        ? entry.accountID
-        : retry
-          ? retry.accountID
-          : await this.account(request.model, entry?.accountID, settings.binary)
+    accountID ??= await this.account(request.model, previousAccount, settings.binary)
     const launch = launchConfig(settings, request, conversationID, agent?.name, this.gateway, true, accountID)
     if (process.env.AGY_AGENT_DEBUG) {
       console.error("[agy-agent] run", JSON.stringify({
@@ -553,6 +594,27 @@ export class AgyRunner {
             return output
           }
         }
+        if (resumedSpeculative && !emitted && !continuation && !retry?.freshFallback) {
+          if (process.env.AGY_AGENT_DEBUG) {
+            console.error(
+              "[agy-agent] speculative resume failed, falling back to checkpoint",
+              JSON.stringify({ sessionID, error: result.error }),
+            )
+          }
+          this.gateway.clear(sessionID, "Retrying on a fresh Antigravity conversation.")
+          await this.closeEntry(sessionID)
+          const fallbackText =
+            users.length > 1
+              ? await prepareCheckpoint(request.prompt, sessionID)
+              : users[users.length - 1] ?? flattenPrompt(request.prompt)
+          return this.runPrimary(request, {
+            accountID,
+            conversationID: undefined,
+            text: fallbackText,
+            tried: retry?.tried ?? [],
+            freshFallback: true,
+          })
+        }
       }
       if (status === "SUCCESS" || status === "CANCELED" || status === "INTERRUPTED") {
         if (conversation) {
@@ -566,7 +628,14 @@ export class AgyRunner {
             updatedAt: Date.now(),
           }
           await this.store.set(sessionID, next)
+          if (status === "SUCCESS") {
+            await this.snapshots.capture(sessionID, conversation, resultUsers, this.resolveConversationsDir(accountID))
+          }
         }
+      } else if (state?.conversationID) {
+        // Keep prior conversationID marked interrupted so a saved prefix
+        // snapshot can still rewind on the next turn.
+        await this.store.set(sessionID, { ...state, interrupted: true, updatedAt: Date.now() })
       } else {
         await this.store.remove(sessionID)
       }
@@ -577,6 +646,35 @@ export class AgyRunner {
       this.armIdle(sessionID, entry, settings.idleMinutes)
       return { kind: "result", result, usage, conversationID: conversation }
     } catch (error) {
+      if (
+        resumedSpeculative &&
+        !emitted &&
+        !continuation &&
+        !retry?.freshFallback &&
+        !isAbortError(error) &&
+        !request.signal?.aborted
+      ) {
+        if (process.env.AGY_AGENT_DEBUG) {
+          console.error(
+            "[agy-agent] speculative resume threw, falling back to checkpoint",
+            JSON.stringify({ sessionID, error: String(error) }),
+          )
+        }
+        this.gateway.clear(sessionID, "Retrying on a fresh Antigravity conversation.")
+        await this.closeEntry(sessionID)
+        entry = undefined
+        const fallbackText =
+          users.length > 1
+            ? await prepareCheckpoint(request.prompt, sessionID)
+            : users[users.length - 1] ?? flattenPrompt(request.prompt)
+        return this.runPrimary(request, {
+          accountID,
+          conversationID: undefined,
+          text: fallbackText,
+          tried: retry?.tried ?? [],
+          freshFallback: true,
+        })
+      }
       this.gateway.clear(sessionID, "The OpenCode model turn ended before the tool result arrived.")
       const conversation = entry.process.conversationID ?? conversationID
       if (isAbortError(error) && conversation) {
@@ -589,6 +687,8 @@ export class AgyRunner {
           interrupted: true,
           updatedAt: Date.now(),
         })
+      } else if (state?.conversationID) {
+        await this.store.set(sessionID, { ...state, interrupted: true, updatedAt: Date.now() })
       } else {
         await this.store.remove(sessionID)
       }
@@ -606,18 +706,40 @@ export class AgyRunner {
     const settings = await this.settings()
     const state = await this.store.get(sessionID)
     const users = await promptUserTexts(request.prompt, sessionID)
-    const sameConversation =
-      state !== undefined &&
-      state.model === request.model &&
-      state.directory === request.directory &&
-      isPrefix(state.users, users)
-    const resume = sameConversation && users.length > (state?.users.length ?? 0)
-    const conversationID = resume ? state!.conversationID : undefined
+    let entry = AgyRunner.entries.get(sessionID)
+    const accountID = await this.account(request.model, entry?.accountID, settings.binary)
+    const sameDirectory = state !== undefined && state.directory === request.directory
+    const sameConversation = sameDirectory && !state.interrupted && isPrefix(state.users, users)
+    const resume = sameConversation && users.length > state!.users.length
+    let conversationID: string | undefined
 
     const host = settings.includeHost ? request.host : ""
     let text: string
     if (resume) {
+      conversationID = state!.conversationID
       text = users.slice(state!.users.length).join("\n\n")
+    } else if (sameDirectory && users.length > 1) {
+      if (entry) {
+        await this.closeEntry(sessionID)
+        entry = undefined
+      }
+      const rewound = await this.snapshots.restorePrefix(
+        sessionID,
+        state!.conversationID,
+        users,
+        this.resolveConversationsDir(accountID),
+      )
+      if (rewound) {
+        conversationID = state!.conversationID
+        text = users.slice(rewound.prefixLength).join("\n\n")
+      } else {
+        const body = await prepareCheckpoint(
+          request.prompt,
+          sessionID,
+          Math.max(8_000, DEFAULT_CHECKPOINT_INLINE_CHARS - host.length),
+        )
+        text = [host, body].filter(Boolean).join("\n\n")
+      }
     } else {
       const body =
         users.length > 1
@@ -627,10 +749,8 @@ export class AgyRunner {
     }
     if (!text.trim()) throw new Error("There is no text to send to Antigravity CLI.")
 
-    const accountID = await this.account(request.model, AgyRunner.entries.get(sessionID)?.accountID, settings.binary)
     const launch = launchConfig(settings, request, conversationID, undefined, this.gateway, false, accountID)
     const key = configKey(launch)
-    let entry = AgyRunner.entries.get(sessionID)
     if (entry) {
       const conversationChanged =
         (conversationID !== undefined &&
@@ -673,7 +793,12 @@ export class AgyRunner {
             interrupted: status !== "SUCCESS",
             updatedAt: Date.now(),
           })
+          if (status === "SUCCESS") {
+            await this.snapshots.capture(sessionID, conversation, users, this.resolveConversationsDir(accountID))
+          }
         }
+      } else if (state?.conversationID) {
+        await this.store.set(sessionID, { ...state, interrupted: true, updatedAt: Date.now() })
       } else {
         await this.store.remove(sessionID)
       }
@@ -695,6 +820,8 @@ export class AgyRunner {
           interrupted: true,
           updatedAt: Date.now(),
         })
+      } else if (state?.conversationID) {
+        await this.store.set(sessionID, { ...state, interrupted: true, updatedAt: Date.now() })
       } else {
         await this.store.remove(sessionID)
       }
@@ -815,6 +942,7 @@ export class AgyRunner {
       } catch {
         await this.closeEntry(sessionID)
         await this.store.remove(sessionID)
+        await this.snapshots.removeSession(sessionID)
         continue
       }
       // A tool call abandoned for a long time keeps agy parked. Stop it so a
@@ -825,9 +953,14 @@ export class AgyRunner {
     }
   }
 
+  async pruneSnapshots(): Promise<void> {
+    await this.snapshots.prune()
+  }
+
   async stopSession(sessionID: string): Promise<void> {
     await this.closeEntry(sessionID)
     await this.store.remove(sessionID)
+    await this.snapshots.removeSession(sessionID)
   }
 
   async stopAll(): Promise<void> {

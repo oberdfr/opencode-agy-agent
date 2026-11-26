@@ -24,7 +24,7 @@ permissions, step boundaries, session continuity, titles, and cleanup.
 | Idle | 5 min; `idle()` on `session.execution.*` for parked turns | 5 min; same events arm the timer for parked turns | Yes |
 | Titles / compaction / generate | Utility call: request's system messages as system prompt, no tools | Throwaway agy process with an isolated, tool-less agent whose prompt is the request's system messages | Yes |
 | Retry | Disabled | Disabled | Yes |
-| Continuity | Claude session id + transcript checkpoints/forks | agy conversation id + user-message prefix; complete transcript replay (no limits) on divergence | Normal turns yes; no native fork/rewind |
+| Continuity | Claude session id + transcript checkpoints/forks | agy conversation id + user-message prefix; native `--conversation` across model/effort switches; opaque per-turn conversation-file snapshots for undo/edit/regenerate rewind (preserves prompt cache); spillover `prepareCheckpoint` fallback on fork/directory change | Rewind & model switch yes (cache hit); fork uses checkpoint fallback |
 | Accounts | One `claude` login | System `agy` login plus any number of added accounts; automatic switch on quota, same conversation | Beyond Claude Agent |
 | Quota in OpenChamber | Built-in Claude usage provider | `ext-agy` usage extension reading agy's own `/quota` for every account | Yes |
 | Reasoning text | Summarized thinking shown | agy only reports `thinking_tokens` | No (agy limitation) |
@@ -80,13 +80,20 @@ permissions, step boundaries, session continuity, titles, and cleanup.
    complete catalog. It is content-addressed and stable between turns, so it
    is served from agy's prompt cache after the first turn.
 3. **Reasoning text.** Not exposed by agy.
-4. **Native fork/rewind.** agy's `/rewind` is an interactive TUI picker and
-   ACP has no rewind or fork method, so an undo or edit cannot cut agy's own
-   conversation. The new conversation gets the complete OpenCode history:
-   every turn, tool call id, full tool input and full tool result, in order;
-   nothing is dropped or shortened (OpenCode's compaction bounds it, as for
-   other providers). The first turn after an undo misses agy's prompt cache
-   for the history; later turns hit it again.
+4. **Rewind, model switch, and fork.** agy's `/rewind` is an interactive TUI
+   picker and `/fork` is disabled in print mode. However:
+   - **Model & effort switches** resume the same `--conversation <id>` natively
+     (verified across effort levels and even Gemini ↔ Claude) with no replay.
+   - **Undo, edit, regenerate, and post-abort retry** restore an opaque per-turn
+     snapshot of `conversations/<id>.*` (excluding `-shm`, without reading or
+     modifying SQLite/protobuf internals) for the longest matching strict
+     user-message prefix, then resume `--conversation <id>` with only the new
+     or edited message — verified to keep ~85%+ prompt cache hit on rewind.
+   - **Cross-session fork / directory change / unknown agy storage layout**
+     gracefully falls back to `prepareCheckpoint()` (keeping recent turns,
+     compaction summary, and the new message inline under agy's ~24k-token
+     `<USER_REQUEST>` truncation limit, with the complete lossless transcript
+     saved to disk).
 5. **Harness tools.** `call_mcp_tool`, `list_resources`, `read_resource` and
    `manage_task` remain; they are not work tools and their steps are hidden.
 6. **Usage.** Approximated from per-response step usage and the turn result.

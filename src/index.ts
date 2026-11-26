@@ -402,6 +402,7 @@ export default Plugin.define({
     reapTimer.unref?.()
 
     void store.prune().catch(() => {})
+    void runner.pruneSnapshots().catch(() => {})
 
     const events = new AbortController()
     const subscription = (async () => {
