@@ -3,12 +3,14 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-// A stand-in for `agy`: the system account is out of Gemini quota, the added
-// account is not. Every invocation is logged for the assertions below.
+// A stand-in for `agy`: the system sign-in and the first added account are out
+// of Gemini quota, the second added account is not. Every invocation is logged
+// for the assertions below.
 const FAKE_AGY = `#!/usr/bin/env node
 const fs = require("node:fs")
-const added = process.env.DBUS_SESSION_BUS_ADDRESS === "disabled:"
-const who = added ? "added" : "system"
+const match = /(acct-[a-z0-9]+)/.exec(process.env.DBUS_SESSION_BUS_ADDRESS === "disabled:" ? process.env.HOME : "")
+const who = match ? match[1] : "system"
+const added = who === "acct-test0002"
 const args = process.argv.slice(2)
 const log = (entry) => fs.appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({ who, home: process.env.HOME, args, ...entry }) + "\\n")
 if (args[0] === "-p" && args[1] === "/quota") {
@@ -62,7 +64,13 @@ beforeAll(async () => {
   await mkdir(join(root, "data"), { recursive: true })
   await writeFile(
     join(root, "data", "accounts.json"),
-    JSON.stringify({ version: 1, accounts: [{ id: "acct-test0001", email: "second@example.com", addedAt: 1 }] }),
+    JSON.stringify({
+      version: 1,
+      accounts: [
+        { id: "acct-test0001", email: "first@example.com", addedAt: 1 },
+        { id: "acct-test0002", email: "second@example.com", addedAt: 2 },
+      ],
+    }),
   )
 })
 
@@ -100,7 +108,7 @@ describe("multiple accounts", () => {
     )
   })
 
-  test("a quota failure moves the turn to the next account and keeps the conversation", async () => {
+  async function makeRunner(selected: string | undefined) {
     const { AgyRunner } = await import("../src/session-manager.ts")
     const { AgyToolGateway } = await import("../src/gateway.ts")
     const { SessionStore } = await import("../src/state.ts")
@@ -123,27 +131,36 @@ describe("multiple accounts", () => {
       nodeBinary: "node",
       nativePrompt: false,
     })
-    const runner = new AgyRunner(ctx, new SessionStore(storage), settings, gateway, true)
+    const runner = new AgyRunner(ctx, new SessionStore(storage), settings, gateway, true, async () => selected)
+    return { runner, gateway }
+  }
+
+  function request(sessionID: string, events: string[]) {
+    return {
+      sessionID,
+      model: "gemini-4-neon-high",
+      prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "do the thing" }] }],
+      directory: root,
+      host: "",
+      agentID: "build",
+      base: "base",
+      role: "",
+      instructions: "",
+      environment: "",
+      plan: false,
+      tools: [],
+      kind: "primary" as const,
+      onEvent: (event: { event: string; step_update?: { text_delta?: string } }) => {
+        if (event.event === "step_update" && event.step_update?.text_delta) events.push(event.step_update.text_delta)
+      },
+    }
+  }
+
+  test("a quota failure moves the turn to the next account and keeps the conversation", async () => {
+    const { runner, gateway } = await makeRunner("acct-test0001")
     const events: string[] = []
     try {
-      const output = await runner.run({
-        sessionID: "ses_quota",
-        model: "gemini-4-neon-high",
-        prompt: [{ role: "user", content: [{ type: "text", text: "do the thing" }] }],
-        directory: root,
-        host: "",
-        agentID: "build",
-        base: "base",
-        role: "",
-        instructions: "",
-        environment: "",
-        plan: false,
-        tools: [],
-        kind: "primary",
-        onEvent: (event) => {
-          if (event.event === "step_update" && event.step_update.text_delta) events.push(event.step_update.text_delta)
-        },
-      })
+      const output = await runner.run(request("ses_quota", events) as never)
       expect(output.kind).toBe("result")
       expect(output.result?.status).toBe("SUCCESS")
       expect(events.join("")).toBe("hello from added")
@@ -151,7 +168,9 @@ describe("multiple accounts", () => {
       expect(output.usage.input).toBe(12)
 
       const turns = (await entries()).filter((entry) => entry.kind === "turn")
-      expect(turns.map((entry) => entry.who)).toEqual(["system", "added"])
+      // The selected account first, then the next added one; never the
+      // system sign-in, which follows whatever account agy was switched to.
+      expect(turns.map((entry) => entry.who)).toEqual(["acct-test0001", "acct-test0002"])
       expect(turns[1].args).toContain("--conversation")
       expect(turns[1].conversation).toBe("conv-1")
       // Nothing was shown yet, so the request is sent again with a note.
@@ -160,9 +179,28 @@ describe("multiple accounts", () => {
 
       const core = await import("../src/accounts-core.mjs")
       const cache = await core.readQuotaCache()
-      expect(cache.active).toBe("acct-test0001")
-      expect(core.accountAvailable(cache.accounts.system, "gemini-4-neon-high")).toBe(false)
-      expect(core.accountAvailable(cache.accounts.system, "claude-opus-5-5-high")).toBe(true)
+      expect(cache.active).toBe("acct-test0002")
+      expect(cache.selected).toBe("acct-test0001")
+      expect(core.accountAvailable(cache.accounts["acct-test0001"], "gemini-4-neon-high")).toBe(false)
+      expect(core.accountAvailable(cache.accounts["acct-test0001"], "claude-opus-5-5-high")).toBe(true)
+    } finally {
+      await runner.stopAll()
+      await gateway.close?.()
+    }
+  })
+
+  test("the account selected in OpenCode is used, not the system sign-in", async () => {
+    const before = (await entries()).length
+    const { runner, gateway } = await makeRunner("acct-test0002")
+    const events: string[] = []
+    try {
+      const output = await runner.run(request("ses_pinned", events) as never)
+      expect(output.result?.status).toBe("SUCCESS")
+      const turns = (await entries()).slice(before).filter((entry) => entry.kind === "turn")
+      expect(turns.map((entry) => entry.who)).toEqual(["acct-test0002"])
+      const core = await import("../src/accounts-core.mjs")
+      const listed = (await core.listAccounts()).map((account) => account.id)
+      expect(listed).toEqual(["acct-test0001", "acct-test0002"])
     } finally {
       await runner.stopAll()
       await gateway.close?.()

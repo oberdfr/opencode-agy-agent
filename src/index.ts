@@ -10,7 +10,16 @@ import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
 import { fileURLToPath } from "node:url"
 import type { Credential } from "@opencode/schema/credential"
 import { classifyAgyFailure } from "./agy.js"
-import { refreshQuotas, removeAccount, startLogin } from "./accounts-core.mjs"
+import {
+  SYSTEM_ACCOUNT,
+  accountEnv,
+  listAccounts,
+  readQuotaCache,
+  refreshQuotas,
+  removeAccount,
+  setSelectedAccount,
+  startLogin,
+} from "./accounts-core.mjs"
 import { cleanupAgentFiles, hostContext, type SystemPartLike } from "./host.js"
 import { sharedGateway, type AgyToolGateway } from "./gateway.js"
 import { ensureMcpServer } from "./gemini.js"
@@ -23,6 +32,7 @@ import { SessionStore, type StorageLike } from "./state.js"
 const CACHE_KEY = "catalog"
 const CACHE_TTL = 24 * 60 * 60 * 1000
 const REFRESH_CHECK = 6 * 60 * 60 * 1000
+const SELECTION_CHECK = 30 * 1000
 const LOGIN_URL = "https://antigravity.google/docs/cli/using"
 const ACCOUNT_METHOD = "agy-account"
 const ACCOUNT_REFERENCE_EXPIRES = 4_102_444_800_000
@@ -30,6 +40,8 @@ const ACCOUNT_REFERENCE_EXPIRES = 4_102_444_800_000
 interface CatalogCache {
   at: number
   raw: RawModel[]
+  /** Account whose `agy models` produced this list. */
+  account?: string
 }
 
 function isCache(value: unknown): value is CatalogCache {
@@ -88,15 +100,47 @@ export default Plugin.define({
     // refresh in the background when it is stale.
     let catalog: AgyModel[] = groupModels(FALLBACK_MODELS)
     let cachedAt = 0
+    let catalogAccount: string | undefined
     try {
       const cached = await ctx.storage.get(CACHE_KEY)
       if (isCache(cached)) {
         catalog = groupModels(cached.raw)
         cachedAt = cached.at
+        catalogAccount = cached.account
       }
     } catch {
       // fall through to the built-in fallback list
     }
+
+    /**
+     * The account selected in OpenCode/OpenChamber: the integration's active
+     * connection. An "Add another account" connection stores only the plugin's
+     * account id (never a token); the plain `agy` sign-in method means the
+     * system sign-in. undefined when it cannot be read.
+     */
+    const selectedAccount = async (): Promise<string | undefined> => {
+      try {
+        const connection = await ctx.integration.connection.active(INTEGRATION_ID)
+        if (!connection) return undefined
+        const credential = await ctx.integration.connection.resolve(connection)
+        const metadata =
+          credential && typeof credential === "object" && "metadata" in credential
+            ? (credential.metadata as Record<string, unknown> | undefined)
+            : undefined
+        const id = metadata?.accountID
+        if (typeof id === "string") {
+          const known = (await listAccounts()).some((account) => account.id === id)
+          return known ? id : undefined
+        }
+        return SYSTEM_ACCOUNT
+      } catch {
+        return undefined
+      }
+    }
+
+    /** Account the model list should come from: the selected one, else the one in use. */
+    const catalogAccountNow = async (): Promise<string> =>
+      (await selectedAccount()) ?? (await readQuotaCache().catch(() => undefined))?.active ?? SYSTEM_ACCOUNT
 
     await ctx.integration.transform((editor) => {
       editor.update(INTEGRATION_ID, (integration) => {
@@ -207,7 +251,7 @@ export default Plugin.define({
       const { AgyToolGateway: Gateway } = await import("./gateway.js")
       gateway = new Gateway()
     }
-    const runner = new AgyRunner(ctx, store, () => readSettings(ctx), gateway, bridge)
+    const runner = new AgyRunner(ctx, store, () => readSettings(ctx), gateway, bridge, selectedAccount)
     void cleanupAgentFiles(undefined, AgyRunner.agentPathInUse).catch(() => {})
 
     await ctx.aisdk.hook(
@@ -272,14 +316,21 @@ export default Plugin.define({
       { providerID: PROVIDER_ID },
     )
 
-    const refresh = async (): Promise<void> => {
-      const settings = await readSettings(ctx)
-      const raw = await discoverModels(settings.binary)
-      if (raw.length === 0) return
-      catalog = groupModels(raw)
-      await ctx.storage.set(CACHE_KEY, { at: Date.now(), raw } as never)
-      await ctx.provider.reload()
-    }
+    let refreshing: Promise<void> | undefined
+    const refresh = (): Promise<void> =>
+      (refreshing ??= (async () => {
+        const settings = await readSettings(ctx)
+        const account = await catalogAccountNow()
+        const raw = await discoverModels(settings.binary, 45_000, accountEnv(account))
+        if (raw.length === 0) return
+        catalog = groupModels(raw)
+        catalogAccount = account
+        cachedAt = Date.now()
+        await ctx.storage.set(CACHE_KEY, { at: cachedAt, raw, account } as never)
+        await ctx.provider.reload()
+      })().finally(() => {
+        refreshing = undefined
+      }))
 
     const checkStatus = async (): Promise<void> => {
       let connection
@@ -291,7 +342,7 @@ export default Plugin.define({
       if (!connection) return
       try {
         const settings = await readSettings(ctx)
-        const raw = await discoverModels(settings.binary, 25_000)
+        const raw = await discoverModels(settings.binary, 25_000, accountEnv(await catalogAccountNow()))
         if (raw.length === 0) throw new Error("`agy models` returned no models")
         await ctx.integration.connection.status({
           integrationID: INTEGRATION_ID,
@@ -316,17 +367,34 @@ export default Plugin.define({
     }
 
     // Keep startup cheap: cached/fallback models are already registered.
-    if (Date.now() - cachedAt > CACHE_TTL) {
-      void refresh().catch((error) => {
-        console.error("[agy-agent] model refresh failed:", error instanceof Error ? error.message : error)
-      })
-    }
+    void (async () => {
+      if (Date.now() - cachedAt > CACHE_TTL || catalogAccount !== (await catalogAccountNow())) await refresh()
+    })().catch((error) => {
+      console.error("[agy-agent] model refresh failed:", error instanceof Error ? error.message : error)
+    })
     void checkStatus().catch(() => {})
 
     const refreshTimer = setInterval(() => {
       void refresh().catch(() => {})
     }, REFRESH_CHECK)
     refreshTimer.unref?.()
+
+    // Follow the selection made in OpenChamber (Settings → Providers →
+    // Antigravity accounts): record it for the quota display and load that
+    // account's model list. Turns read the selection themselves.
+    let lastSelected: string | undefined
+    const followSelection = async (): Promise<void> => {
+      const selected = await selectedAccount()
+      if (!selected || selected === lastSelected) return
+      lastSelected = selected
+      await setSelectedAccount(selected).catch(() => {})
+      if (selected !== catalogAccount) await refresh().catch(() => {})
+    }
+    void followSelection().catch(() => {})
+    const selectionTimer = setInterval(() => {
+      void followSelection().catch(() => {})
+    }, SELECTION_CHECK)
+    selectionTimer.unref?.()
 
     const reapTimer = setInterval(() => {
       void runner.reap().catch(() => {})
@@ -360,6 +428,7 @@ export default Plugin.define({
     return async () => {
       events.abort()
       clearInterval(refreshTimer)
+      clearInterval(selectionTimer)
       clearInterval(reapTimer)
       await subscription.catch(() => {})
       await runner.stopAll()

@@ -29,6 +29,7 @@ export interface QuotaEntry {
 
 export interface QuotaCache {
   active: string
+  selected?: string
   accounts: Record<string, QuotaEntry>
 }
 
@@ -79,9 +80,10 @@ export declare function markExhausted(id: string, model: string, message?: strin
 export declare function accountAvailable(entry: QuotaEntry | undefined, model: string, now?: number): boolean
 export declare function chooseAccount(
   model: string,
-  options?: { current?: string; exclude?: readonly string[] },
+  options?: { current?: string; preferred?: string; exclude?: readonly string[] },
 ): Promise<Account | undefined>
 export declare function setActiveAccount(id: string): Promise<void>
+export declare function setSelectedAccount(id: string): Promise<void>
 export declare function startLogin(options?: { binary?: string; methodId?: string; timeoutMs?: number }): Promise<LoginSession>
 export declare function removeAccount(id: string): Promise<void>
 export declare function setAccountEnabled(id: string, enabled: boolean): Promise<void>

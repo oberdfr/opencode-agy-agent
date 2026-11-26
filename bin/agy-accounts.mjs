@@ -7,9 +7,10 @@
  *   agy-accounts remove <id>     forget an added account
  *   agy-accounts enable <id>     offer an account for switching again
  *   agy-accounts disable <id>    keep an account but never switch to it
- *   agy-accounts use <id>        make an account the current one
+ *   agy-accounts use <id>        select an account (OpenChamber's selection wins when it changes)
  *
- * `system` is the account `agy` itself is signed in to.
+ * `system` is the account `agy` itself is signed in to. It is used only when
+ * no account was added, or when it is the selected one.
  */
 
 import {
@@ -17,7 +18,7 @@ import {
   refreshQuotas,
   removeAccount,
   setAccountEnabled,
-  setActiveAccount,
+  setSelectedAccount,
   startLogin,
 } from "../src/accounts-core.mjs"
 
@@ -28,7 +29,10 @@ async function list() {
   const all = await listAccounts()
   for (const account of all) {
     const entry = cache.accounts[account.id]
-    const flags = [account.id === cache.active ? "current" : "", account.disabled ? "disabled" : ""].filter(Boolean)
+    const flags = [
+      account.id === cache.selected ? "selected" : "",
+      account.id === cache.active ? "in use" : "",
+      account.disabled ? "disabled" : ""].filter(Boolean)
     console.log(`${account.id}\t${account.label}${flags.length ? `\t(${flags.join(", ")})` : ""}`)
     if (!accounts.some((enabled) => enabled.id === account.id)) continue
     if (!entry) continue
@@ -64,7 +68,7 @@ const commands = {
   remove: async () => removeAccount(required()),
   enable: async () => setAccountEnabled(required(), true),
   disable: async () => setAccountEnabled(required(), false),
-  use: async () => setActiveAccount(required()),
+  use: async () => setSelectedAccount(required()),
 }
 
 function required() {

@@ -511,11 +511,11 @@ export async function runAgyOnce(
   launch: AgyLaunch,
   text: string,
   options: AgyTurnOptions = {},
-): Promise<{ result: AgyResult; conversationID?: string }> {
+): Promise<{ result: AgyResult; conversationID?: string; stepUsage?: AgyUsage }> {
   const process = new AgyProcess(launch)
   try {
     const result = await process.turn(text, options)
-    return { result, conversationID: process.conversationID }
+    return { result, conversationID: process.conversationID, stepUsage: process.stepUsage }
   } finally {
     await process.stop()
   }

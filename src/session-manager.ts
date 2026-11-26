@@ -20,6 +20,7 @@ import {
   markExhausted,
   refreshQuotas,
   setActiveAccount,
+  setSelectedAccount,
 } from "./accounts-core.mjs"
 import { MCP_SERVER, agentBody, ensureAgentFile, removeAgentFile, utilityBody } from "./host.js"
 import type { AgyToolGateway, ToolCall } from "./gateway.js"
@@ -69,6 +70,36 @@ function usageDelta(
   }
 }
 
+const USAGE_KEYS = ["input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens"] as const
+
+function addUsage(total: AgyUsage | undefined, step: AgyUsage | undefined): AgyUsage | undefined {
+  if (!step) return total
+  const next: Record<string, number> = {}
+  for (const key of USAGE_KEYS) next[key] = (total?.[key] ?? 0) + (step[key] ?? 0)
+  return next as AgyUsage
+}
+
+/**
+ * Usage of the response that ended the turn. OpenCode reads a message's
+ * tokens as that response's context, so this must never be agy's
+ * cumulative turn total (dozens of tool steps would add up to several
+ * times the context window). Prefer the final response's own step usage;
+ * otherwise subtract the steps already reported from a cumulative result;
+ * a result smaller than that sum is already per-response.
+ */
+export function finalUsage(
+  result: AgyUsage | undefined,
+  lastStep: AgyUsage | undefined,
+  reportedStep: AgyUsage | undefined,
+  reportedSum: AgyUsage | undefined,
+): UsageDelta {
+  if (lastStep && lastStep !== reportedStep) return usageDelta(lastStep, undefined, true)
+  if (!result) return usageDelta(undefined, undefined, true)
+  if (!reportedSum) return usageDelta(result, undefined, true)
+  const cumulative = USAGE_KEYS.every((key) => (result[key] ?? 0) >= (reportedSum[key] ?? 0))
+  return cumulative ? usageDelta(result, reportedSum) : usageDelta(result, undefined, true)
+}
+
 export interface ModelRequest {
   sessionID?: string
   /** Exact agy slug, including the effort tier. */
@@ -99,6 +130,8 @@ interface Entry {
   idle?: ReturnType<typeof setTimeout>
   agentPath?: string
   reportedUsage?: AgyUsage
+  /** Sum of the step usage already reported for the running turn. */
+  reportedSum?: AgyUsage
   parkedAt?: number
   /** A model request is running for this session right now. */
   active?: boolean
@@ -181,22 +214,33 @@ function launchEnv(...parts: Array<Record<string, string> | undefined>): Record<
 }
 
 /**
- * The account for a new agy process: the current one while it has quota for
- * the model, otherwise the next account that has. With one account this is
- * always the system sign-in, as before multi-account support.
+ * The account for a new agy process: the one selected in OpenCode/OpenChamber
+ * while it has quota for the model, otherwise the session's current one, then
+ * the next account that has quota. Never follows an account change made in
+ * agy or the Antigravity app: added accounts keep their own sign-in.
  */
-async function pickAccount(model: string, current: string | undefined, binary: string): Promise<string> {
+async function pickAccount(
+  model: string,
+  current: string | undefined,
+  binary: string,
+  selected?: string,
+): Promise<string> {
   let enabled: Awaited<ReturnType<typeof listAccounts>>
   try {
+    if (selected) await setSelectedAccount(selected).catch(() => {})
     enabled = (await listAccounts()).filter((account) => !account.disabled)
   } catch {
-    return current ?? SYSTEM_ACCOUNT
+    return selected ?? current ?? SYSTEM_ACCOUNT
   }
   if (enabled.length <= 1) return enabled[0]?.id ?? SYSTEM_ACCOUNT
   // Keep the cached quota reasonably fresh without delaying the turn.
   void refreshQuotas({ binary, maxAgeMs: 10 * 60 * 1000 }).catch(() => {})
-  const chosen = await chooseAccount(model, { current }).catch(() => undefined)
-  const id = chosen?.id ?? current ?? enabled[0].id
+  const chosen = await chooseAccount(model, { current, preferred: selected }).catch(() => undefined)
+  const id =
+    chosen?.id ??
+    enabled.find((account) => account.id === selected)?.id ??
+    enabled.find((account) => account.id === current)?.id ??
+    enabled[0].id
   await setActiveAccount(id).catch(() => {})
   return id
 }
@@ -232,7 +276,14 @@ export class AgyRunner {
     private readonly settings: () => Promise<AgySettings>,
     private readonly gateway: AgyToolGateway,
     private readonly bridge: boolean,
+    /** The account selected in OpenCode/OpenChamber, when known. */
+    private readonly selectedAccount: () => Promise<string | undefined> = async () => undefined,
   ) {}
+
+  private async account(model: string, current: string | undefined, binary: string): Promise<string> {
+    const selected = await this.selectedAccount().catch(() => undefined)
+    return pickAccount(model, current, binary, selected)
+  }
 
   async run(request: ModelRequest): Promise<RunOutput> {
     if (request.kind !== "primary" || !request.sessionID) return this.runOnce(request)
@@ -342,7 +393,7 @@ export class AgyRunner {
         ? entry.accountID
         : retry
           ? retry.accountID
-          : await pickAccount(request.model, entry?.accountID, settings.binary)
+          : await this.account(request.model, entry?.accountID, settings.binary)
     const launch = launchConfig(settings, request, conversationID, agent?.name, this.gateway, true, accountID)
     if (process.env.AGY_AGENT_DEBUG) {
       console.error("[agy-agent] run", JSON.stringify({
@@ -442,7 +493,11 @@ export class AgyRunner {
           }
           await this.store.set(sessionID, next)
         }
-        const step = usageDelta(entry.process.stepUsage, entry.reportedUsage, true)
+        // A step whose usage was already reported (no new response since)
+        // adds nothing.
+        const fresh = entry.process.stepUsage !== entry.reportedUsage ? entry.process.stepUsage : undefined
+        const step = usageDelta(fresh, undefined, true)
+        entry.reportedSum = addUsage(entry.reportedSum, fresh)
         entry.reportedUsage = entry.process.stepUsage
         entry.parkedAt = Date.now()
         // A parked turn is still busy: do not start the idle timer until the
@@ -487,7 +542,7 @@ export class AgyRunner {
               tried,
             })
             // Usage reported by the failed attempt still counts.
-            const failed = usageDelta(result.usage, current.reportedUsage)
+            const failed = finalUsage(result.usage, current.process.stepUsage, current.reportedUsage, current.reportedSum)
             output.usage = {
               input: output.usage.input + failed.input,
               cacheRead: output.usage.cacheRead + failed.cacheRead,
@@ -515,8 +570,9 @@ export class AgyRunner {
       } else {
         await this.store.remove(sessionID)
       }
-      const usage = usageDelta(result.usage, entry.reportedUsage)
+      const usage = finalUsage(result.usage, entry.process.stepUsage, entry.reportedUsage, entry.reportedSum)
       entry.reportedUsage = undefined
+      entry.reportedSum = undefined
       entry.parkedAt = undefined
       this.armIdle(sessionID, entry, settings.idleMinutes)
       return { kind: "result", result, usage, conversationID: conversation }
@@ -568,7 +624,8 @@ export class AgyRunner {
     }
     if (!text.trim()) throw new Error("There is no text to send to Antigravity CLI.")
 
-    const launch = launchConfig(settings, request, conversationID, undefined, this.gateway, false)
+    const accountID = await this.account(request.model, AgyRunner.entries.get(sessionID)?.accountID, settings.binary)
+    const launch = launchConfig(settings, request, conversationID, undefined, this.gateway, false, accountID)
     const key = configKey(launch)
     let entry = AgyRunner.entries.get(sessionID)
     if (entry) {
@@ -584,7 +641,7 @@ export class AgyRunner {
       }
     }
     if (!entry) {
-      entry = { process: new AgyProcess(launch), configKey: key, lastUsed: Date.now(), accountID: SYSTEM_ACCOUNT }
+      entry = { process: new AgyProcess(launch), configKey: key, lastUsed: Date.now(), accountID }
       AgyRunner.entries.set(sessionID, entry)
       this.owned.add(sessionID)
     }
@@ -620,7 +677,7 @@ export class AgyRunner {
       return {
         kind: "result",
         result,
-        usage: usageDelta(result.usage, undefined),
+        usage: finalUsage(result.usage, entry.process.stepUsage, undefined, undefined),
         conversationID: conversation,
       }
     } catch (error) {
@@ -667,10 +724,10 @@ export class AgyRunner {
       : undefined
     try {
       const tried: string[] = []
-      let accountID = await pickAccount(request.model, undefined, settings.binary)
+      let accountID = await this.account(request.model, undefined, settings.binary)
       for (;;) {
         const launch = launchConfig(settings, request, undefined, agent?.name, this.gateway, false, accountID)
-        const { result, conversationID } = await runAgyOnce(launch, text, {
+        const { result, conversationID, stepUsage } = await runAgyOnce(launch, text, {
           signal: request.signal,
           timeoutMs: settings.timeoutMinutes * 60_000,
           onEvent: request.onEvent,
@@ -690,7 +747,7 @@ export class AgyRunner {
             continue
           }
         }
-        return { kind: "result", result, usage: usageDelta(result.usage, undefined), conversationID }
+        return { kind: "result", result, usage: finalUsage(result.usage, stepUsage, undefined, undefined), conversationID }
       }
     } finally {
       await removeAgentFile(agent?.path)

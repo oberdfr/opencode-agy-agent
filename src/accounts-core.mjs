@@ -117,28 +117,35 @@ export async function systemEmail() {
 }
 
 /**
- * Every account in switching order: the system sign-in first, then added
- * ones. An added account that is the same Google account as the system
- * sign-in shares its quota, so it is left out.
+ * Every account OpenCode may run agy as, in switching order.
+ *
+ * The system sign-in is whatever account the user's own `agy` (or the
+ * Antigravity app) is signed in to right now, and it changes whenever the user
+ * switches account there. So once accounts were added in OpenCode/OpenChamber,
+ * only those are used: each keeps its own sign-in in its own HOME, which no
+ * outside account change touches. The system sign-in is used only when no
+ * account was added, or when it is the selected connection.
  */
 export async function listAccounts() {
   const registry = await readRegistry()
+  const cache = await readQuotaCache()
   const email = await systemEmail().catch(() => undefined)
-  const added = registry.accounts
-    .filter((account) => !email || account.email !== email)
-    .map((account) => ({
-      ...account,
-      system: false,
-      label: account.label || account.email || account.id,
-    }))
+  const added = registry.accounts.map((account) => ({
+    ...account,
+    system: false,
+    label: account.label || account.email || account.id,
+  }))
+  const useSystem = added.length === 0 || cache.selected === SYSTEM_ACCOUNT
+  if (!useSystem) return added
   const system = {
     id: SYSTEM_ACCOUNT,
     system: true,
     email,
-    label: email ?? "System sign-in",
+    label: email ? `${email} (agy sign-in)` : "agy sign-in",
     disabled: !registry.useSystem,
   }
-  return [system, ...added]
+  // The same Google account added again shares the system sign-in's quota.
+  return [system, ...added.filter((account) => !email || account.email !== email)]
 }
 
 /**
@@ -337,6 +344,8 @@ export async function readQuotaCache() {
   const value = await readJson(quotaPath(), {})
   return {
     active: typeof value?.active === "string" ? value.active : SYSTEM_ACCOUNT,
+    /** The account selected in OpenCode/OpenChamber (the active connection). */
+    selected: typeof value?.selected === "string" ? value.selected : undefined,
     accounts: value?.accounts && typeof value.accounts === "object" ? value.accounts : {},
   }
 }
@@ -445,12 +454,24 @@ export async function chooseAccount(model, options = {}) {
   const accounts = (await listAccounts()).filter((account) => !account.disabled)
   const cache = await readQuotaCache()
   const exclude = new Set(options.exclude ?? [])
-  const current = options.current ?? cache.active
+  // The selected account comes first whenever it has quota again; then the
+  // one this session already runs on; then the rest in order.
+  const preferred = [options.preferred ?? cache.selected, options.current ?? cache.active].filter(Boolean)
   const ordered = [
-    ...accounts.filter((account) => account.id === current),
-    ...accounts.filter((account) => account.id !== current),
-  ].filter((account) => !exclude.has(account.id))
+    ...preferred.flatMap((id) => accounts.filter((account) => account.id === id)),
+    ...accounts.filter((account) => !preferred.includes(account.id)),
+  ].filter((account, index, list) => !exclude.has(account.id) && list.indexOf(account) === index)
   return ordered.find((account) => accountAvailable(cache.accounts[account.id], model))
+}
+
+/**
+ * Remember the account selected in OpenCode/OpenChamber. Selecting an account
+ * also makes it the one in use, so the sidebar follows the selection at once.
+ */
+export async function setSelectedAccount(id) {
+  const cache = await readQuotaCache()
+  if (cache.selected === id && cache.active === id) return
+  await updateQuotaCache((current) => ({ ...current, selected: id, active: id }))
 }
 
 export async function setActiveAccount(id) {

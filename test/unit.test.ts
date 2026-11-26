@@ -4,6 +4,7 @@ import { instructionsFromSystem, toolCatalog } from "../src/host.ts"
 import { FALLBACK_MODELS, groupModels } from "../src/models.ts"
 import { checkpoint, isPrefix } from "../src/prompt.ts"
 import { accountAvailable, parseQuota, parseResetDelay } from "../src/accounts-core.mjs"
+import { finalUsage } from "../src/session-manager.ts"
 
 describe("model catalog", () => {
   test("groups effort slugs into variants", () => {
@@ -178,5 +179,45 @@ describe("prompt helpers", () => {
     expect(text).not.toContain("env")
     expect(text).toContain("Use tabs.")
     expect(text).toContain("extra instructions")
+  })
+})
+
+describe("final turn usage", () => {
+  // A real Gemini 4 Hydrogen turn: ~40 tool steps of ~125k context each. agy's
+  // result is the turn total, which OpenCode showed as 5,421,481 / 1,048,576.
+  const step = (input: number, cache: number) => ({ input_tokens: input, cache_read_tokens: cache, output_tokens: 150, thinking_tokens: 20 })
+
+  test("the final response's own step usage is the context, not the turn total", () => {
+    const steps = Array.from({ length: 40 }, (_, index) => step(2_500, 100_000 + index * 600))
+    const reportedSum = steps.reduce(
+      (sum, item) => ({
+        input_tokens: sum.input_tokens + item.input_tokens,
+        cache_read_tokens: sum.cache_read_tokens + item.cache_read_tokens,
+        output_tokens: sum.output_tokens + item.output_tokens,
+        thinking_tokens: sum.thinking_tokens + item.thinking_tokens,
+      }),
+      { input_tokens: 0, cache_read_tokens: 0, output_tokens: 0, thinking_tokens: 0 },
+    )
+    const last = step(2_800, 126_100)
+    const total = {
+      input_tokens: reportedSum.input_tokens + last.input_tokens,
+      cache_read_tokens: reportedSum.cache_read_tokens + last.cache_read_tokens,
+      output_tokens: reportedSum.output_tokens + last.output_tokens,
+      thinking_tokens: reportedSum.thinking_tokens + last.thinking_tokens,
+    }
+    // With its own step usage.
+    const own = finalUsage(total, last, steps[39], reportedSum)
+    expect(own.input + own.cacheRead).toBe(128_900)
+    // Without: the cumulative total minus every step already reported.
+    const derived = finalUsage(total, steps[39], steps[39], reportedSum)
+    expect(derived.input + derived.cacheRead).toBe(128_900)
+    expect(derived.output).toBe(150)
+  })
+
+  test("a per-response result is used as is", () => {
+    const usage = finalUsage(step(3_000, 120_000), undefined, undefined, step(2_000, 400_000))
+    expect(usage.input + usage.cacheRead).toBe(123_000)
+    const single = finalUsage(step(10, 20), undefined, undefined, undefined)
+    expect(single.input + single.cacheRead).toBe(30)
   })
 })
