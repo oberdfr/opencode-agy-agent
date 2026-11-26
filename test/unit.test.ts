@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { agyArgs, classifyAgyFailure, userMessage } from "../src/agy.ts"
+import { agyArgs, buildAgyEnv, classifyAgyFailure, userMessage } from "../src/agy.ts"
 import { instructionsFromSystem, toolCatalog } from "../src/host.ts"
 import { FALLBACK_MODELS, groupModels } from "../src/models.ts"
 import { readFile } from "node:fs/promises"
@@ -77,11 +77,49 @@ describe("agy launch", () => {
 })
 
 describe("failure classification", () => {
-  test("recognizes auth, quota, model, and permission failures", () => {
+  test("recognizes auth, quota, model, permission, verification, subscription, and corrupt-thinking failures", () => {
     expect(classifyAgyFailure("authentication required").code).toBe("agy.auth")
+    expect(classifyAgyFailure("No browser is available here").code).toBe("agy.auth")
     expect(classifyAgyFailure("quota exhausted").code).toBe("agy.quota")
+    expect(classifyAgyFailure("Error 429, Status: RESOURCE_EXHAUSTED").code).toBe("agy.quota")
+    expect(classifyAgyFailure("Status: RESOURCE_EXHAUSTED").code).toBe("agy.quota")
+    expect(classifyAgyFailure("reason:QUOTA_EXHAUSTED").code).toBe("agy.quota")
     expect(classifyAgyFailure("unknown model selection").code).toBe("agy.model")
     expect(classifyAgyFailure("permission check failed for write_file").code).toBe("agy.permission")
+    expect(
+      classifyAgyFailure("messages.4.content.0: Invalid `signature` in `thinking` block").code,
+    ).toBe("agy.corrupt_conversation")
+    expect(
+      classifyAgyFailure("messages.2.content.1.thinking.signature: Field required").code,
+    ).toBe("agy.corrupt_conversation")
+    const verify = classifyAgyFailure(
+      'PERMISSION_DENIED: {"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/verify/123"}}]}}',
+    )
+    expect(verify.code).toBe("agy.verification")
+    expect(verify.message).toContain("https://accounts.google.com/verify/123")
+    expect(classifyAgyFailure("SUBSCRIPTION_REQUIRED").code).toBe("agy.subscription")
+  })
+
+  test("buildAgyEnv disables auto-update and strips conflicting Google env vars for isolated accounts", () => {
+    const base = {
+      PATH: "/usr/bin",
+      GEMINI_API_KEY: "ambient-key",
+      GOOGLE_API_KEY: "ambient-google",
+      GEMINI_HOME: "/other/.gemini",
+      CHROME_CRASHPAD_PIPE_NAME: "/tmp/crashpad",
+    }
+    const isolated = buildAgyEnv({ HOME: "/tmp/acct-1" }, base)
+    expect(isolated.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true")
+    expect(isolated.CHROME_CRASHPAD_PIPE_NAME).toBeUndefined()
+    expect(isolated.GEMINI_API_KEY).toBeUndefined()
+    expect(isolated.GOOGLE_API_KEY).toBeUndefined()
+    expect(isolated.GEMINI_HOME).toBeUndefined()
+    expect(isolated.HOME).toBe("/tmp/acct-1")
+
+    const system = buildAgyEnv(undefined, base)
+    expect(system.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true")
+    expect(system.CHROME_CRASHPAD_PIPE_NAME).toBeUndefined()
+    expect(system.GEMINI_API_KEY).toBe("ambient-key")
   })
 })
 
@@ -179,10 +217,15 @@ describe("prompt helpers", () => {
     expect(accountAvailable({ ok: true, windows, fetchedAt: 0 }, "claude-opus-5-5-high", Date.parse("2026-11-26T00:00:00Z"))).toBe(true)
   })
 
-  test("quota errors carry their reset delay", () => {
+  test("quota errors carry their reset delay (human, Go duration, retryDelay, and ISO timestamp)", () => {
     expect(parseResetDelay("Individual quota reached. Please upgrade. Resets in 2h26m1s.")).toBe(
       (2 * 3600 + 26 * 60 + 1) * 1000,
     )
+    expect(parseResetDelay("reason:QUOTA_EXHAUSTED quotaResetDelay:4m42s")).toBe((4 * 60 + 42) * 1000)
+    expect(parseResetDelay("retryDelay:1.5s")).toBe(1500)
+    expect(parseResetDelay("Resets in 500ms")).toBe(500)
+    const now = Date.parse("2026-11-26T17:00:00Z")
+    expect(parseResetDelay("quotaResetTimeStamp:2026-11-26T18:30:00Z", now)).toBe(90 * 60 * 1000)
     expect(parseResetDelay("rate limited")).toBeUndefined()
     expect(classifyAgyFailure("Individual quota reached. Resets in 2h").code).toBe("agy.quota")
   })

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { AgyToolGateway } from "../src/gateway.ts"
 import { AgyRunner } from "../src/session-manager.ts"
-import { ConversationSnapshots, prefixHash } from "../src/snapshots.ts"
+import { ConversationSnapshots, cleanupConversationFiles, prefixHash } from "../src/snapshots.ts"
 import { SessionStore } from "../src/state.ts"
 
 const tempDirs: string[] = []
@@ -167,6 +167,14 @@ rl.on("line", (line) => {
     return
   }
 
+  if (history.length > 0 && text.includes("TRIGGER_BAD_SIGNATURE")) {
+    process.stdout.write(JSON.stringify({
+      event: "result",
+      result: { conversation_id: cid, status: "ERROR", error: "messages.2.content.0: Invalid \`signature\` in \`thinking\` block", usage: { input_tokens: 1, output_tokens: 0, cache_read_tokens: 0, thinking_tokens: 0 } }
+    }) + "\\n")
+    return
+  }
+
   history.push(text)
   writeFileSync(dbPath, JSON.stringify(history))
   const reply = "model=" + model + " hist=" + history.join("|")
@@ -311,6 +319,57 @@ rl.on("line", (line) => {
       expect(calls[6].requestedConv).toBeUndefined()
       expect(calls[6].text).toContain("<conversation_history>")
       expect(calls[6].text).toContain("TRIGGER_RESUME_ERROR")
+
+      // Turn 5: Normal warm turn hits INVALID_THINKING_SIGNATURE -> auto-recovers on a fresh conversation!
+      const cidBeforeCorrupt = t4.out.conversationID!
+      const t5 = await runTurn(
+        ["ALPHA", "GAMMA", "TRIGGER_RESUME_ERROR", "TRIGGER_BAD_SIGNATURE"],
+        "claude-sonnet-5-5-high",
+      )
+      expect(t5.out.result?.status).toBe("SUCCESS")
+      expect(t5.out.conversationID).not.toBe(cidBeforeCorrupt)
+      expect(t5.text).toContain("<conversation_history>")
+      expect(t5.text).toContain("TRIGGER_BAD_SIGNATURE")
+
+      // Utility runOnce() cleans up its throwaway conversation files on disk.
+      const utilOut = await runner.run({
+        sessionID: "ses_rw",
+        model: "gemini-4-neon-high",
+        prompt: [{ role: "user", content: [{ type: "text", text: "Generate title" }] }] as never,
+        directory: root,
+        host: "",
+        agentID: "build",
+        base: "",
+        role: "",
+        instructions: "",
+        environment: "",
+        plan: false,
+        tools: [],
+        kind: "utility",
+        onEvent: () => {},
+      })
+      expect(utilOut.conversationID).toBeTruthy()
+      const remaining = await readdir(convDir)
+      expect(remaining).not.toContain(`${utilOut.conversationID}.db`)
+
+      // Direct cleanupConversationFiles removes db + brain + annotations
+      const cliDir = join(root, "cli-clean")
+      const cleanConv = join(cliDir, "conversations")
+      const cleanBrain = join(cliDir, "brain", "conv-99")
+      const cleanAnn = join(cliDir, "annotations")
+      await import("node:fs/promises").then(async (fs) => {
+        await fs.mkdir(cleanConv, { recursive: true })
+        await fs.mkdir(cleanBrain, { recursive: true })
+        await fs.mkdir(cleanAnn, { recursive: true })
+      })
+      await writeFile(join(cleanConv, "conv-99.db"), "x")
+      await writeFile(join(cleanConv, "conv-99.db-wal"), "x")
+      await writeFile(join(cleanBrain, "step.txt"), "x")
+      await writeFile(join(cleanAnn, "conv-99.pbtxt"), "x")
+      await cleanupConversationFiles("conv-99", cleanConv)
+      expect(await readdir(cleanConv)).toEqual([])
+      expect(await readdir(join(cliDir, "brain"))).toEqual([])
+      expect(await readdir(cleanAnn)).toEqual([])
     } finally {
       await runner.stopAll()
       await gateway.close?.()

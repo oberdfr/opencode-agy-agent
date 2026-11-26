@@ -169,16 +169,91 @@ function parseLine(line: string): AgyEvent | undefined {
   return { event: "raw", line: text.slice(0, 4000) }
 }
 
+const INVALID_THINKING_SIGNATURE =
+  /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/i
+
+const STRIPPED_ISOLATED_ENV = new Set([
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+  "GOOGLE_CLOUD_QUOTA_PROJECT",
+  "GOOGLE_GENAI_USE_VERTEXAI",
+  "GCLOUD_PROJECT",
+  "CLOUDSDK_CORE_PROJECT",
+  "AGY_ACP_CCPA_PROJECT",
+  "GEMINI_HOME",
+])
+
+/**
+ * Build the child environment for spawning `agy`:
+ * - Always disables CLI auto-update (`"true"`, not `"1"`) so running warm
+ *   sessions are never disrupted by an in-place self-update.
+ * - Drops `CHROME_CRASHPAD_PIPE_NAME` to avoid noisy Crashpad stderr errors.
+ * - For isolated per-account HOMEs, strips ambient Google/Gemini API-key and
+ *   `GEMINI_HOME` variables so shell credentials cannot hijack an OAuth account.
+ */
+export function buildAgyEnv(
+  extra?: Record<string, string>,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const isolated = Boolean(extra?.HOME)
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(base)) {
+    const upper = key.toUpperCase()
+    if (upper === "CHROME_CRASHPAD_PIPE_NAME") continue
+    if (isolated && STRIPPED_ISOLATED_ENV.has(upper)) continue
+    env[key] = value
+  }
+  return {
+    ...env,
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    ...extra,
+  }
+}
+
+function extractValidationUrl(message: string): string | undefined {
+  const jsonMatch = /"validation_url"\s*:\s*"(https:\/\/[^"]+)"/i.exec(message)
+  if (jsonMatch) return jsonMatch[1]
+  const kvMatch = /\bvalidation_url:(https:\/\/[^\s\]"',]+)/i.exec(message)
+  return kvMatch?.[1]
+}
+
 export function classifyAgyFailure(message: string): AgyError {
+  if (INVALID_THINKING_SIGNATURE.test(message)) {
+    return new AgyError(
+      "agy.corrupt_conversation",
+      "Antigravity's saved conversation has an invalid thinking signature and needs a fresh session.",
+      message,
+    )
+  }
+  if (/\bVALIDATION_REQUIRED\b/i.test(message) || /verify your google account/i.test(message)) {
+    const url = extractValidationUrl(message)
+    return new AgyError(
+      "agy.verification",
+      url
+        ? `Google account verification is required for this Antigravity account. Open ${url} to verify, then try again.`
+        : "Google account verification is required for this Antigravity account. Verify the account in a browser, then try again.",
+      message,
+    )
+  }
+  if (/\bSUBSCRIPTION_REQUIRED\b/i.test(message)) {
+    return new AgyError(
+      "agy.subscription",
+      "Google requires an eligible Antigravity subscription for this account.",
+      message,
+    )
+  }
   const text = message.toLowerCase()
-  if (/authentication required|not logged in|login required|sign in|unauthenticated/.test(text)) {
+  if (/authentication required|not logged in|login required|sign in|unauthenticated|no browser is available here/.test(text)) {
     return new AgyError(
       "agy.auth",
       "Antigravity CLI is not signed in. Run `agy` in a terminal and sign in, then try again.",
       message,
     )
   }
-  if (/quota|rate limit|too many requests|resource exhausted|429/.test(text)) {
+  if (/\b(quota[_ ]exhausted|resource[_ ]exhausted|rate[_ ]limit|too many requests|429)\b|quota/.test(text)) {
     return new AgyError(
       "agy.quota",
       "Antigravity CLI is out of quota or rate limited. Wait for the limit to reset or pick another model.",
@@ -255,7 +330,7 @@ export class AgyProcess {
     const binary = this.launch.binary || process.env.AGY_BIN || "agy"
     const child = spawn(binary, agyArgs(this.launch), {
       cwd: this.launch.cwd,
-      env: { ...process.env, ...this.launch.env },
+      env: buildAgyEnv(this.launch.env),
       stdio: ["pipe", "pipe", "pipe"],
     })
     this.child = child

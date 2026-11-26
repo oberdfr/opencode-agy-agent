@@ -18,6 +18,7 @@ import {
   chooseAccount,
   listAccounts,
   markExhausted,
+  markUnavailable,
   refreshQuotas,
   setActiveAccount,
   setSelectedAccount,
@@ -26,7 +27,7 @@ import { MCP_SERVER, agentBody, ensureAgentFile, removeAgentFile, utilityBody } 
 import type { AgyToolGateway, ToolCall } from "./gateway.js"
 import { DEFAULT_CHECKPOINT_INLINE_CHARS, flattenPrompt, isPrefix, prepareCheckpoint, promptUserTexts } from "./prompt.js"
 import type { AgySettings } from "./settings.js"
-import { ConversationSnapshots, conversationsDir } from "./snapshots.js"
+import { ConversationSnapshots, cleanupConversationFiles, conversationsDir } from "./snapshots.js"
 import { SessionStore, type ConversationState } from "./state.js"
 import { isAbortError, stableStringify } from "./util.js"
 
@@ -563,18 +564,32 @@ export class AgyRunner {
       if (status === "ERROR" && !request.signal?.aborted) {
         const tried = [...(retry?.tried ?? []), accountID]
         const message = result.error ?? ""
-        if (classifyAgyFailure(message).code === "agy.quota" && tried.length <= MAX_ACCOUNT_RETRIES) {
-          await markExhausted(accountID, request.model, message).catch(() => {})
+        const diagnosticText = [message, entry.process.diagnostics].filter(Boolean).join("\n")
+        const classified = classifyAgyFailure(diagnosticText)
+        const switchableAccountError =
+          classified.code === "agy.quota" ||
+          classified.code === "agy.auth" ||
+          classified.code === "agy.verification" ||
+          classified.code === "agy.subscription"
+        if (switchableAccountError && tried.length <= MAX_ACCOUNT_RETRIES) {
+          if (classified.code === "agy.quota") {
+            await markExhausted(accountID, request.model, diagnosticText).catch(() => {})
+          } else {
+            await markUnavailable(accountID, classified.code, classified.message).catch(() => {})
+          }
           const next = await chooseAccount(request.model, { exclude: tried }).catch(() => undefined)
           if (next) {
             if (process.env.AGY_AGENT_DEBUG) {
-              console.error("[agy-agent] quota switch", JSON.stringify({ sessionID, from: accountID, to: next.id }))
+              console.error(
+                "[agy-agent] account switch",
+                JSON.stringify({ sessionID, reason: classified.code, from: accountID, to: next.id }),
+              )
             }
             await setActiveAccount(next.id).catch(() => {})
             const nothingYet = !emitted && !continuation
             const original = retry ? retry.text : text
             const retryText = conversation ? switchNote(nothingYet ? original : undefined) : original
-            this.gateway.clear(sessionID, "The Antigravity account ran out of quota; retrying on another account.")
+            this.gateway.clear(sessionID, "The Antigravity account could not serve this turn; retrying on another account.")
             await this.closeEntry(sessionID)
             const output = await this.runPrimary(request, {
               accountID: next.id,
@@ -594,11 +609,16 @@ export class AgyRunner {
             return output
           }
         }
-        if (resumedSpeculative && !emitted && !continuation && !retry?.freshFallback) {
+        const shouldFallbackFresh =
+          (resumedSpeculative || classified.code === "agy.corrupt_conversation") &&
+          !emitted &&
+          !continuation &&
+          !retry?.freshFallback
+        if (shouldFallbackFresh) {
           if (process.env.AGY_AGENT_DEBUG) {
             console.error(
-              "[agy-agent] speculative resume failed, falling back to checkpoint",
-              JSON.stringify({ sessionID, error: result.error }),
+              "[agy-agent] recovering on fresh conversation with checkpoint",
+              JSON.stringify({ sessionID, reason: classified.code, error: result.error }),
             )
           }
           this.gateway.clear(sessionID, "Retrying on a fresh Antigravity conversation.")
@@ -852,6 +872,7 @@ export class AgyRunner {
           unique: true,
         })
       : undefined
+    const createdConversations: Array<{ conversationID: string; accountID: string }> = []
     try {
       const tried: string[] = []
       let accountID = await this.account(request.model, undefined, settings.binary)
@@ -862,25 +883,38 @@ export class AgyRunner {
           timeoutMs: settings.timeoutMinutes * 60_000,
           onEvent: request.onEvent,
         })
+        if (conversationID) createdConversations.push({ conversationID, accountID })
         tried.push(accountID)
-        if (
-          result.status === "ERROR" &&
-          !request.signal?.aborted &&
-          classifyAgyFailure(result.error ?? "").code === "agy.quota" &&
-          tried.length <= MAX_ACCOUNT_RETRIES
-        ) {
-          await markExhausted(accountID, request.model, result.error).catch(() => {})
-          const next = await chooseAccount(request.model, { exclude: tried }).catch(() => undefined)
-          if (next) {
-            await setActiveAccount(next.id).catch(() => {})
-            accountID = next.id
-            continue
+        if (result.status === "ERROR" && !request.signal?.aborted && tried.length <= MAX_ACCOUNT_RETRIES) {
+          const classified = classifyAgyFailure(result.error ?? "")
+          const switchable =
+            classified.code === "agy.quota" ||
+            classified.code === "agy.auth" ||
+            classified.code === "agy.verification" ||
+            classified.code === "agy.subscription"
+          if (switchable) {
+            if (classified.code === "agy.quota") {
+              await markExhausted(accountID, request.model, result.error).catch(() => {})
+            } else {
+              await markUnavailable(accountID, classified.code, classified.message).catch(() => {})
+            }
+            const next = await chooseAccount(request.model, { exclude: tried }).catch(() => undefined)
+            if (next) {
+              await setActiveAccount(next.id).catch(() => {})
+              accountID = next.id
+              continue
+            }
           }
         }
         return { kind: "result", result, usage: finalUsage(result.usage, stepUsage, undefined, undefined), conversationID }
       }
     } finally {
       await removeAgentFile(agent?.path)
+      await Promise.all(
+        createdConversations.map((item) =>
+          cleanupConversationFiles(item.conversationID, this.resolveConversationsDir(item.accountID)),
+        ),
+      )
     }
   }
 

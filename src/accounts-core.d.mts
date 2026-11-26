@@ -75,8 +75,9 @@ export declare function groupMatchesModel(group: string, model: string): boolean
 export declare function fetchQuota(id: string, options?: QuotaOptions): Promise<QuotaEntry>
 export declare function readQuotaCache(): Promise<QuotaCache>
 export declare function refreshQuotas(options?: QuotaOptions): Promise<{ accounts: Account[]; cache: QuotaCache }>
-export declare function parseResetDelay(message: string | undefined): number | undefined
+export declare function parseResetDelay(message: string | undefined, now?: number): number | undefined
 export declare function markExhausted(id: string, model: string, message?: string): Promise<void>
+export declare function markUnavailable(id: string, reason: string, message?: string): Promise<void>
 export declare function accountAvailable(entry: QuotaEntry | undefined, model: string, now?: number): boolean
 export declare function chooseAccount(
   model: string,

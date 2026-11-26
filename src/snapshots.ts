@@ -49,6 +49,33 @@ export function conversationsDir(accountID?: string): string {
   return join(realGeminiDir(), "antigravity-cli", "conversations")
 }
 
+/**
+ * Remove throwaway `agy` session files created by one-shot utility calls
+ * (titles, compaction, generate): `<cid>.db*`, `brain/<cid>`, and
+ * `annotations/<cid>.pbtxt`. Best-effort and strictly guarded against unsafe IDs.
+ */
+export async function cleanupConversationFiles(
+  conversationID: string | undefined,
+  convDir: string,
+): Promise<void> {
+  if (!conversationID) return
+  const safeCid = safeSegment(conversationID)
+  if (!safeCid) return
+  try {
+    const entries = await readdir(convDir, { withFileTypes: true })
+    for (const entry of entries) {
+      if (entry.isFile() && matchesConversation(entry.name, safeCid)) {
+        await rm(join(convDir, entry.name), { force: true }).catch(() => {})
+      }
+    }
+  } catch {
+    // Best effort.
+  }
+  const cliDir = join(convDir, "..")
+  await rm(join(cliDir, "brain", safeCid), { recursive: true, force: true }).catch(() => {})
+  await rm(join(cliDir, "annotations", `${safeCid}.pbtxt`), { force: true }).catch(() => {})
+}
+
 function matchesConversation(name: string, conversationID: string): boolean {
   return name === conversationID || name.startsWith(conversationID + ".")
 }

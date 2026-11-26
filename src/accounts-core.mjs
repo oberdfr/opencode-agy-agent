@@ -157,9 +157,16 @@ export function accountEnv(id) {
   const home = accountHome(id)
   return {
     HOME: home,
-    // No session bus: agy cannot use the shared keyring and keeps this
+    // No session bus: agy cannot use the shared Linux keyring and keeps this
     // account's sign-in in its own file storage under HOME.
     DBUS_SESSION_BUS_ADDRESS: "disabled:",
+    AGY_ACP_FORCE_FILE_STORAGE: "1",
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    // On macOS/Windows (no D-Bus), agy 1.5 uses per-profile file storage when
+    // SSH_CONNECTION is present instead of the shared OS keychain/credential store.
+    ...(process.platform !== "linux"
+      ? { SSH_CONNECTION: process.env.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" }
+      : {}),
     XDG_CONFIG_HOME: join(home, ".config"),
     XDG_DATA_HOME: join(home, ".local", "share"),
     XDG_STATE_HOME: join(home, ".local", "state"),
@@ -269,6 +276,32 @@ export function groupMatchesModel(group, model) {
   return false
 }
 
+const STRIPPED_ISOLATED_ENV = new Set([
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+  "GOOGLE_CLOUD_QUOTA_PROJECT",
+  "GOOGLE_GENAI_USE_VERTEXAI",
+  "GCLOUD_PROJECT",
+  "CLOUDSDK_CORE_PROJECT",
+  "AGY_ACP_CCPA_PROJECT",
+  "GEMINI_HOME",
+])
+
+function cleanSpawnEnv(extra) {
+  const isolated = Boolean(extra?.HOME)
+  const out = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    const upper = key.toUpperCase()
+    if (upper === "CHROME_CRASHPAD_PIPE_NAME") continue
+    if (isolated && STRIPPED_ISOLATED_ENV.has(upper)) continue
+    out[key] = value
+  }
+  return { ...out, AGY_CLI_DISABLE_AUTO_UPDATE: "true", ...extra }
+}
+
 function runAgy(binary, args, env, timeoutMs, stopWhen) {
   return new Promise((resolvePromise) => {
     let stdout = ""
@@ -278,7 +311,7 @@ function runAgy(binary, args, env, timeoutMs, stopWhen) {
     try {
       child = spawn(binary, args, {
         cwd: tmpdir(),
-        env: { ...process.env, ...env },
+        env: cleanSpawnEnv(env),
         stdio: ["ignore", "pipe", "pipe"],
       })
     } catch (error) {
@@ -398,15 +431,60 @@ export async function refreshQuotas(options = {}) {
   return { accounts, cache: await readQuotaCache() }
 }
 
-/** Parse "Resets in 2h26m1s" (and similar) from an agy quota error. */
-export function parseResetDelay(message) {
-  const match = /resets?\s+in\s+((?:\d+\s*[dhms]\s*)+)/i.exec(String(message || ""))
-  if (!match) return undefined
+const DURATION_UNIT_MS = {
+  ns: 1e-6,
+  us: 1e-3,
+  "µs": 1e-3,
+  "μs": 1e-3,
+  ms: 1,
+  s: 1000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+}
+
+function parseDurationMs(text) {
   let ms = 0
-  for (const [, value, unit] of match[1].matchAll(/(\d+)\s*([dhms])/gi)) {
-    ms += Number(value) * { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 }[unit.toLowerCase()]
+  for (const [, value, unit] of String(text).matchAll(/(\d+(?:\.\d+)?)\s*(ns|us|µs|μs|ms|[dhms])/gi)) {
+    const factor = DURATION_UNIT_MS[unit.toLowerCase()] ?? DURATION_UNIT_MS[unit] ?? 0
+    ms += Number(value) * factor
   }
-  return ms > 0 ? ms : undefined
+  return ms > 0 ? Math.round(ms) : undefined
+}
+
+/**
+ * Parse reset timing from Antigravity / Google API quota errors:
+ * - `quotaResetTimeStamp:<ISO>`
+ * - `quotaResetDelay:<go-duration>` / `retryDelay:<go-duration>`
+ * - `Resets in 2h26m1s` (including decimals and `ms`/`µs`)
+ */
+export function parseResetDelay(message, now = Date.now()) {
+  const text = String(message || "")
+  const ts = /\bquotaResetTimeStamp:([^\s\]"',]+)/.exec(text)?.[1]
+  if (ts) {
+    const parsed = Date.parse(ts)
+    if (Number.isFinite(parsed) && parsed > now) return parsed - now
+  }
+  const structured =
+    /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|[dhms]))+)(?=[\s\]"',]|$)/i.exec(text)?.[1] ??
+    /\bretryDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|[dhms]))+)(?=[\s\]"',]|$)/i.exec(text)?.[1] ??
+    /\bresets?\s+in\s+((?:\d+(?:\.\d+)?\s*(?:ns|us|µs|μs|ms|[dhms])\s*)+)/i.exec(text)?.[1]
+  return structured ? parseDurationMs(structured) : undefined
+}
+
+/** Record that `id` cannot be used right now (needs sign-in, Google verification, or subscription). */
+export async function markUnavailable(id, reason, message) {
+  await updateQuotaCache((current) => {
+    const entry = current.accounts[id] ?? { ok: false, windows: [], fetchedAt: 0 }
+    current.accounts[id] = {
+      ...entry,
+      ok: false,
+      needsAuth: true,
+      error: message || reason,
+      fetchedAt: Date.now(),
+    }
+    return current
+  })
 }
 
 /** Record that `id` ran out of quota for `model`'s group. */
@@ -545,13 +623,12 @@ export async function startLogin(options = {}) {
   const shim = await ensureShim()
   const urlFile = join(dataRoot(), "accounts", id, "login-url.txt")
   await rm(urlFile, { force: true })
-  const env = {
-    ...process.env,
+  const env = cleanSpawnEnv({
     ...accountEnv(id),
     PATH: `${shim}${process.env.PATH ? `:${process.env.PATH}` : ""}`,
     BROWSER: join(shim, "xdg-open"),
     AGY_AGENT_URL_FILE: urlFile,
-  }
+  })
   const child = spawn(binary, ["acp", "--stdio"], { cwd: home, env, stdio: ["pipe", "pipe", "pipe"] })
   let buffer = ""
   const pending = new Map()
