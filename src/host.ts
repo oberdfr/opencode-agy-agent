@@ -171,6 +171,8 @@ export interface AgentBodyInput {
   environment: string
   tools: readonly LanguageModelV3FunctionTool[]
   serverName: string
+  /** Directory where attached images/media are staged for agy's scoped `read_file`. */
+  mediaDir?: string
 }
 
 /**
@@ -180,10 +182,20 @@ export interface AgentBodyInput {
  * always gets them through `call_mcp_tool`. Both routes reach the same
  * gateway, so a direct declaration is used when a future agy offers one.
  */
-function toolAccess(serverName: string, tools: readonly LanguageModelV3FunctionTool[]): string {
+function toolAccess(
+  serverName: string,
+  tools: readonly LanguageModelV3FunctionTool[],
+  mediaDir?: string,
+): string {
+  const mediaNote = mediaDir
+    ? [
+        `For attached images or media staged under \`${mediaDir}\` (shown as \`[Attached image: ...]\` or \`[Attached file: ...]\`), call \`read_file\` directly on that path to inspect the visual content; \`read_file\` is restricted to staged media and cannot read workspace or system files (always use OpenCode's \`read\` tool via \`call_mcp_tool\` for everything else).`,
+      ]
+    : []
   return [
     "# OpenCode tools",
     "Antigravity's own file, shell, edit, browser, and subagent tools are not available in this session. All work goes through the OpenCode tools below, which OpenCode runs with its own permissions.",
+    ...mediaNote,
     `Call one with \`call_mcp_tool\`: \`ServerName: "${serverName}"\`, \`ToolName\` set to the tool's name, and \`Arguments\` a JSON object matching its input schema. If the tool is also offered directly as \`mcp_${serverName}_<name>\`, calling it that way is the same.`,
     `Example: \`{"ServerName":"${serverName}","ToolName":"shell","Arguments":{"command":"ls"}}\`. Make the call; do not describe it instead. Several independent calls can be made in parallel.`,
     "Each tool below is complete: its full description and its JSON input schema.",
@@ -202,7 +214,7 @@ export function agentBody(input: AgentBodyInput): string {
   if (input.role.trim()) blocks.push("# Agent role (from OpenCode)\n" + input.role.trim())
   if (input.instructions.trim()) blocks.push(input.instructions.trim())
   if (!input.nativePrompt && input.environment.trim()) blocks.push(input.environment.trim())
-  blocks.push(toolAccess(input.serverName, input.tools))
+  blocks.push(toolAccess(input.serverName, input.tools, input.mediaDir))
   return blocks.join("\n\n").replace(/\n{4,}/g, "\n\n\n").trim()
 }
 
@@ -243,6 +255,7 @@ export interface AgentFile {
   path: string
   body: string
   isolated: boolean
+  tools: readonly string[]
 }
 
 /**
@@ -255,10 +268,17 @@ export async function ensureAgentFile(input: {
   body: string
   isolated: boolean
   unique?: boolean
+  tools?: readonly string[]
 }): Promise<AgentFile> {
+  const allowedTools = input.tools ? [...input.tools] : []
+  const toolLine = `tools: [${allowedTools.map(yamlString).join(", ")}]`
+  const hashInput =
+    (input.isolated ? "isolated\n" : "native\n") +
+    (allowedTools.length > 0 ? `${toolLine}\n` : "") +
+    input.body
   const name = input.unique
     ? `${AGENT_PREFIX}util-${randomBytes(6).toString("hex")}`
-    : agentName(input.sessionID, (input.isolated ? "isolated\n" : "native\n") + input.body)
+    : agentName(input.sessionID, hashInput)
   const dir = agentsDir()
   const path = join(dir, `${name}.md`)
   const description = `OpenCode agy session ${name.slice(AGENT_PREFIX.length)}`
@@ -266,13 +286,13 @@ export async function ensureAgentFile(input: {
     "---",
     `name: ${yamlString(name)}`,
     `description: ${yamlString(description)}`,
-    "tools: []",
+    toolLine,
     "mainAgent: true",
     "subagent: false",
   ]
   if (input.isolated) front.push("excludeDefaultComponents: true")
   const file = [...front, "---", AGENT_MARKER, "", input.body, ""].join("\n")
-  const result = { name, path, body: input.body, isolated: input.isolated }
+  const result = { name, path, body: input.body, isolated: input.isolated, tools: allowedTools }
   try {
     if ((await readFile(path, "utf8")) === file) return result
   } catch {

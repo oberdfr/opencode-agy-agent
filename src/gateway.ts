@@ -20,6 +20,7 @@ import type {
 import { randomBytes } from "node:crypto"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import { MCP_SERVER } from "./host.js"
+import { stageMediaSync } from "./prompt.js"
 
 export interface ToolCall {
   id: string
@@ -91,7 +92,7 @@ function text(value: string, isError = false): ToolResult {
 }
 
 /** Convert an AI SDK tool-result output into MCP content. */
-export function convertToolResult(output: LanguageModelV3ToolResultOutput): ToolResult {
+export function convertToolResult(output: LanguageModelV3ToolResultOutput, sessionID?: string): ToolResult {
   const content: ToolResult["content"] = []
   switch (output.type) {
     case "text":
@@ -112,6 +113,25 @@ export function convertToolResult(output: LanguageModelV3ToolResultOutput): Tool
           continue
         }
         if (part.type === "image-data" || part.type === "file-data") {
+          if (sessionID) {
+            const filename =
+              "filename" in part && typeof (part as { filename?: unknown }).filename === "string"
+                ? (part as { filename: string }).filename
+                : undefined
+            const staged = stageMediaSync({
+              data: part.data,
+              mediaType: part.mediaType,
+              filename,
+              sessionID,
+            })
+            if (staged) {
+              content.push({
+                type: "text",
+                text: `${staged.reference} (call read_file on this path to view it)`,
+              })
+              continue
+            }
+          }
           content.push({ type: "image", data: part.data, mimeType: part.mediaType })
           continue
         }
@@ -268,27 +288,63 @@ export class AgyToolGateway {
   /**
    * Resolve MCP calls from the tool results in an OpenCode model prompt.
    * Returns how many calls were released and whether OpenCode aborted a tool.
+   *
+   * OpenCode splits media returned by a tool (e.g. `read` on an image) out of
+   * the `tool-result` into a synthetic `user` message immediately following the
+   * `tool` message(s). We stage those files into the session's media directory
+   * and attach their paths to the resolved tool result so agy can inspect them
+   * immediately with its scoped `read_file` tool.
    */
   resolve(sessionID: string, prompt: LanguageModelV3Prompt): { resolved: number; aborted: boolean } {
     const session = this.sessions.get(sessionID)
     if (!session || session.pending.size === 0) return { resolved: 0, aborted: false }
-    let resolved = 0
     let aborted = false
-    for (const part of collectToolResults(prompt)) {
-      const call = session.pending.get(part.toolCallId)
-      if (!call) continue
-      const state = flags(part)
-      if (state.toolAborted) aborted = true
-      const result = state.toolAborted
-        ? text("Cancelled by user.")
-        : convertToolResult(part.output)
-      if (state.toolError) result.isError = true
-      session.pending.delete(call.id)
-      clearTimeout(call.timer)
-      call.resolve(result)
-      resolved++
+    const matched: Array<{ call: Pending; result: ToolResult }> = []
+    let lastResolvedIndex = -1
+    for (let index = 0; index < prompt.length; index++) {
+      const message = prompt[index]
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue
+      for (const part of message.content) {
+        if (part.type !== "tool-result") continue
+        const call = session.pending.get(part.toolCallId)
+        if (!call) continue
+        const state = flags(part)
+        if (state.toolAborted) aborted = true
+        const result = state.toolAborted
+          ? text("Cancelled by user.")
+          : convertToolResult(part.output, sessionID)
+        if (state.toolError) result.isError = true
+        session.pending.delete(call.id)
+        clearTimeout(call.timer)
+        matched.push({ call, result })
+        lastResolvedIndex = index
+      }
     }
-    return { resolved, aborted }
+    if (matched.length > 0 && lastResolvedIndex >= 0) {
+      const trailingMedia: string[] = []
+      for (let index = lastResolvedIndex + 1; index < prompt.length; index++) {
+        const message = prompt[index] as { role?: string; content?: unknown }
+        if (message.role !== "user" || !Array.isArray(message.content)) continue
+        for (const raw of message.content) {
+          if (!raw || typeof raw !== "object") continue
+          const part = raw as { type?: string; data?: unknown; mediaType?: string; filename?: string }
+          if (part.type !== "file" || part.data === undefined || part.data === null) continue
+          const staged = stageMediaSync({
+            data: part.data,
+            mediaType: part.mediaType,
+            filename: part.filename,
+            sessionID,
+          })
+          if (staged) trailingMedia.push(`${staged.reference} (call read_file on this path to view it)`)
+        }
+      }
+      if (trailingMedia.length > 0) {
+        const target = matched[matched.length - 1].result
+        for (const line of trailingMedia) target.content.push({ type: "text", text: line })
+      }
+      for (const entry of matched) entry.call.resolve(entry.result)
+    }
+    return { resolved: matched.length, aborted }
   }
 
   clear(sessionID: string, message: string): void {

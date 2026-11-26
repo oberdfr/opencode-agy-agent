@@ -7,6 +7,7 @@
 
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { createHash } from "node:crypto"
+import { existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { extname, join } from "node:path"
 
@@ -28,7 +29,10 @@ type LooseMessage = {
   content?: unknown
 }
 
-const MEDIA_ROOT = process.env.AGY_AGENT_MEDIA_DIR || "/tmp/opencode/agy-agent"
+export function mediaRoot(): string {
+  const configured = process.env.AGY_AGENT_MEDIA_DIR
+  return configured && configured.trim() ? configured : "/tmp/opencode/agy-agent"
+}
 
 const EXTENSIONS: Record<string, string> = {
   "image/png": ".png",
@@ -68,32 +72,63 @@ function stringify(value: unknown): string | undefined {
   }
 }
 
+function decodeMediaBuffer(data: unknown): Buffer | undefined {
+  if (typeof data === "string") {
+    const trimmed = data.trim()
+    const base64 = /^data:[^;]+;base64,/i.test(trimmed) ? trimmed.replace(/^data:[^;]+;base64,/i, "") : trimmed
+    try {
+      return Buffer.from(base64, "base64")
+    } catch {
+      return undefined
+    }
+  }
+  if (data instanceof Uint8Array) return Buffer.from(data)
+  if (data instanceof ArrayBuffer) return Buffer.from(data)
+  return undefined
+}
+
+/**
+ * Write an attached binary/image part to the session's media staging directory
+ * under `mediaRoot()`, where agy's scoped `read_file` tool is allowed to open
+ * it for multimodal vision.
+ */
+export function stageMediaSync(input: {
+  data: unknown
+  mediaType?: string
+  filename?: string
+  sessionID: string
+}): { path: string; kind: "image" | "file"; reference: string } | undefined {
+  const buffer = decodeMediaBuffer(input.data)
+  if (!buffer) return undefined
+  const name = input.filename || "attachment"
+  const hash = createHash("sha256").update(buffer).digest("hex").slice(0, 16)
+  const ext = extname(name) || EXTENSIONS[input.mediaType ?? ""] || ".bin"
+  const safeSession = input.sessionID.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80)
+  const dir = join(mediaRoot(), safeSession)
+  const path = join(dir, `${hash}${ext}`)
+  try {
+    mkdirSync(dir, { recursive: true })
+    if (!existsSync(path)) writeFileSync(path, buffer)
+    const kind = (input.mediaType ?? "").startsWith("image/") ? "image" : "file"
+    return { path, kind, reference: `[Attached ${kind}: ${path}]` }
+  } catch {
+    return undefined
+  }
+}
+
 async function materialize(part: LoosePart, sessionID: string): Promise<string | undefined> {
   const name = part.filename || "attachment"
   if (part.data instanceof URL) return `[Attached file: ${part.data.toString()}]`
   if (typeof part.data === "string" && /^https?:\/\//i.test(part.data)) return `[Attached file: ${part.data}]`
   if (part.data === undefined || part.data === null) return `[Attached file: ${name}]`
 
-  let buffer: Buffer
-  if (typeof part.data === "string") {
-    // AI SDK file data is base64 when sent as a string.
-    try {
-      buffer = Buffer.from(part.data, "base64")
-    } catch {
-      return `[Attached file: ${name}]`
-    }
-  } else if (part.data instanceof Uint8Array) {
-    buffer = Buffer.from(part.data)
-  } else if (part.data instanceof ArrayBuffer) {
-    buffer = Buffer.from(part.data)
-  } else {
-    return `[Attached file: ${name}]`
-  }
+  const buffer = decodeMediaBuffer(part.data)
+  if (!buffer) return `[Attached file: ${name}]`
 
   const hash = createHash("sha256").update(buffer).digest("hex").slice(0, 16)
   const ext = extname(name) || EXTENSIONS[part.mediaType ?? ""] || ".bin"
   const safeSession = sessionID.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80)
-  const dir = join(MEDIA_ROOT, safeSession)
+  const dir = join(mediaRoot(), safeSession)
   const path = join(dir, `${hash}${ext}`)
   try {
     await mkdir(dir, { recursive: true })
@@ -145,7 +180,7 @@ function attribute(value: string): string {
 }
 
 /** Tool output as OpenCode stored it: `{type:"text",value}`, `{type:"json",value}`, content arrays, ... */
-function toolOutput(value: unknown): string {
+function toolOutput(value: unknown, sessionID?: string): string {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     const record = value as Record<string, unknown>
     if ((record.type === "text" || record.type === "error-text") && typeof record.value === "string") return record.value
@@ -155,6 +190,19 @@ function toolOutput(value: unknown): string {
         .map((item) => {
           const entry = item as Record<string, unknown>
           if (entry?.type === "text" && typeof entry.text === "string") return entry.text
+          if (
+            sessionID &&
+            (entry?.type === "image-data" || entry?.type === "file-data") &&
+            entry.data !== undefined
+          ) {
+            const staged = stageMediaSync({
+              data: entry.data,
+              mediaType: typeof entry.mediaType === "string" ? entry.mediaType : undefined,
+              filename: typeof entry.filename === "string" ? entry.filename : undefined,
+              sessionID,
+            })
+            if (staged) return staged.reference
+          }
           if (typeof entry?.mediaType === "string") return `[${entry.mediaType} content]`
           return stringify(item) ?? ""
         })
@@ -177,7 +225,7 @@ const CHECKPOINT_HEADER =
  */
 export const DEFAULT_CHECKPOINT_INLINE_CHARS = 48_000
 
-function serializeTurns(prompt: LanguageModelV3Prompt): { turns: string[]; last?: string } {
+function serializeTurns(prompt: LanguageModelV3Prompt, sessionID?: string): { turns: string[]; last?: string } {
   const turns: string[] = []
   for (const message of messageList(prompt)) {
     const role = message.role
@@ -190,7 +238,21 @@ function serializeTurns(prompt: LanguageModelV3Prompt): { turns: string[]; last?
         if (!text) continue
         blocks.push(part.type === "reasoning" ? `<reasoning>\n${text}\n</reasoning>` : text)
       } else if (part.type === "file") {
-        blocks.push(`[Attached file: ${part.filename ?? part.mediaType ?? "file"}]`)
+        if (part.data instanceof URL) {
+          blocks.push(`[Attached file: ${part.data.toString()}]`)
+        } else if (typeof part.data === "string" && /^https?:\/\//i.test(part.data)) {
+          blocks.push(`[Attached file: ${part.data}]`)
+        } else if (sessionID && part.data !== undefined && part.data !== null) {
+          const staged = stageMediaSync({
+            data: part.data,
+            mediaType: part.mediaType,
+            filename: part.filename,
+            sessionID,
+          })
+          blocks.push(staged?.reference ?? `[Attached file: ${part.filename ?? part.mediaType ?? "file"}]`)
+        } else {
+          blocks.push(`[Attached file: ${part.filename ?? part.mediaType ?? "file"}]`)
+        }
       } else if (part.type === "tool-call") {
         const id = part.toolCallId ? ` id="${attribute(part.toolCallId)}"` : ""
         blocks.push(
@@ -199,7 +261,7 @@ function serializeTurns(prompt: LanguageModelV3Prompt): { turns: string[]; last?
       } else if (part.type === "tool-result") {
         const id = part.toolCallId ? ` id="${attribute(part.toolCallId)}"` : ""
         const name = part.toolName ? ` name="${attribute(part.toolName)}"` : ""
-        blocks.push(`<tool_result${name}${id}>\n${toolOutput(part.output ?? part.result)}\n</tool_result>`)
+        blocks.push(`<tool_result${name}${id}>\n${toolOutput(part.output ?? part.result, sessionID)}\n</tool_result>`)
       }
     }
     if (blocks.length === 0) continue
@@ -235,8 +297,12 @@ function formatCheckpoint(turns: readonly string[], last?: string, note?: string
  * `maxChars` exists only as an explicit safety valve for callers; by default
  * there is no limit.
  */
-export function checkpoint(prompt: LanguageModelV3Prompt, maxChars = Number.POSITIVE_INFINITY): string {
-  const { turns, last } = serializeTurns(prompt)
+export function checkpoint(
+  prompt: LanguageModelV3Prompt,
+  maxChars = Number.POSITIVE_INFINITY,
+  sessionID?: string,
+): string {
+  const { turns, last } = serializeTurns(prompt, sessionID)
   let text = formatCheckpoint(turns, last)
   // An explicit limit keeps the end of the history, which holds the request.
   if (text.length > maxChars) text = "[earlier history omitted]\n" + text.slice(text.length - maxChars)
@@ -246,7 +312,7 @@ export function checkpoint(prompt: LanguageModelV3Prompt, maxChars = Number.POSI
 async function saveTranscript(sessionID: string, transcript: string): Promise<string | undefined> {
   const hash = createHash("sha256").update(transcript).digest("hex").slice(0, 16)
   const safeSession = sessionID.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80)
-  const dir = join(MEDIA_ROOT, safeSession)
+  const dir = join(mediaRoot(), safeSession)
   const path = join(dir, `history-${hash}.txt`)
   try {
     await mkdir(dir, { recursive: true })
@@ -277,7 +343,7 @@ export async function prepareCheckpoint(
   sessionID: string,
   maxInlineChars = DEFAULT_CHECKPOINT_INLINE_CHARS,
 ): Promise<string> {
-  const { turns, last } = serializeTurns(prompt)
+  const { turns, last } = serializeTurns(prompt, sessionID)
   const full = formatCheckpoint(turns, last)
   if (full.length <= maxInlineChars) return full
 

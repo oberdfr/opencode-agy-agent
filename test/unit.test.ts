@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test"
 import { agyArgs, buildAgyEnv, classifyAgyFailure, userMessage } from "../src/agy.ts"
 import { instructionsFromSystem, toolCatalog } from "../src/host.ts"
 import { FALLBACK_MODELS, groupModels } from "../src/models.ts"
-import { readFile } from "node:fs/promises"
+import { mkdtemp, readFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { checkpoint, isPrefix, prepareCheckpoint } from "../src/prompt.ts"
 import { accountAvailable, parseQuota, parseResetDelay } from "../src/accounts-core.mjs"
 import { finalUsage } from "../src/session-manager.ts"
@@ -182,6 +184,40 @@ describe("prompt helpers", () => {
     const saved = await readFile(pathMatch![1], "utf8")
     expect(saved).toContain("middle verbose output " + big)
     expect(saved).toContain("MOST_RECENT_ASSISTANT_REPLY")
+  })
+
+  test("prepareCheckpoint stages attached image files to disk with their paths", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "agy-media-cp-"))
+    const previous = process.env.AGY_AGENT_MEDIA_DIR
+    process.env.AGY_AGENT_MEDIA_DIR = dir
+    try {
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
+      const prompt = [
+        { role: "user", content: [{ type: "text", text: "earlier" }] },
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Look at this screenshot" },
+            {
+              type: "file",
+              data: pngBytes.toString("base64"),
+              mediaType: "image/png",
+              filename: "shot.png",
+            },
+          ],
+        },
+      ]
+      const text = await prepareCheckpoint(prompt as never, "ses_media_cp")
+      const match = /\[Attached image: ([^\]]+)\]/.exec(text)
+      expect(match).not.toBeNull()
+      expect(match![1].startsWith(dir)).toBe(true)
+      const written = await readFile(match![1])
+      expect(Buffer.compare(written, pngBytes)).toBe(0)
+    } finally {
+      if (previous === undefined) delete process.env.AGY_AGENT_MEDIA_DIR
+      else process.env.AGY_AGENT_MEDIA_DIR = previous
+    }
   })
 
   test("parseQuota ignores epoch-0 placeholder reset timestamps", () => {

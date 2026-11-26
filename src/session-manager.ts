@@ -11,6 +11,8 @@
 
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin"
+import { homedir } from "node:os"
+import { resolve as resolvePath } from "node:path"
 import { AgyProcess, classifyAgyFailure, runAgyOnce, type AgyEvent, type AgyResult, type AgyUsage } from "./agy.js"
 import {
   SYSTEM_ACCOUNT,
@@ -23,9 +25,16 @@ import {
   setActiveAccount,
   setSelectedAccount,
 } from "./accounts-core.mjs"
-import { MCP_SERVER, agentBody, ensureAgentFile, removeAgentFile, utilityBody } from "./host.js"
+import { MCP_SERVER, agentBody, ensureAgentFile, removeAgentFile, utilityBody, type AgentFile } from "./host.js"
 import type { AgyToolGateway, ToolCall } from "./gateway.js"
-import { DEFAULT_CHECKPOINT_INLINE_CHARS, flattenPrompt, isPrefix, prepareCheckpoint, promptUserTexts } from "./prompt.js"
+import {
+  DEFAULT_CHECKPOINT_INLINE_CHARS,
+  flattenPrompt,
+  isPrefix,
+  mediaRoot,
+  prepareCheckpoint,
+  promptUserTexts,
+} from "./prompt.js"
 import type { AgySettings } from "./settings.js"
 import { ConversationSnapshots, cleanupConversationFiles, conversationsDir } from "./snapshots.js"
 import { SessionStore, type ConversationState } from "./state.js"
@@ -160,17 +169,44 @@ function switchNote(resend: string | undefined): string {
     : `${note} Continue exactly where you stopped.]`
 }
 
-function mergePermissions(
+const MEDIA_DENY_ROOTS = ["/home", "/Users", "/etc", "/var", "/root", "/proc", "/sys", "/opt", "/srv", "/usr"]
+
+function isSameOrParent(parent: string, child: string): boolean {
+  const normalizedParent = resolvePath(parent)
+  const normalizedChild = resolvePath(child)
+  if (normalizedParent === normalizedChild) return true
+  const prefix = normalizedParent.endsWith("/") ? normalizedParent : `${normalizedParent}/`
+  return normalizedChild.startsWith(prefix)
+}
+
+export function mergePermissions(
   configured: Record<string, unknown> | undefined,
   bridge: boolean,
+  directory?: string,
 ): Record<string, unknown> | undefined {
   if (!bridge) return configured
+  const media = resolvePath(mediaRoot())
   const allow = Array.isArray(configured?.allow)
     ? configured!.allow.filter((value): value is string => typeof value === "string")
     : []
-  const rule = `mcp(${MCP_SERVER}/*)`
-  if (!allow.includes(rule)) allow.push(rule)
-  return { ...(configured ?? {}), allow }
+  for (const rule of [`mcp(${MCP_SERVER}/*)`, `read_file(${media})`]) {
+    if (!allow.includes(rule)) allow.push(rule)
+  }
+  const deny = Array.isArray(configured?.deny)
+    ? configured!.deny.filter((value): value is string => typeof value === "string")
+    : []
+  const candidates = [directory, homedir(), ...MEDIA_DENY_ROOTS].filter(
+    (value): value is string => typeof value === "string" && value.trim().length > 0,
+  )
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    const resolved = resolvePath(candidate)
+    if (seen.has(resolved) || isSameOrParent(resolved, media)) continue
+    seen.add(resolved)
+    const rule = `read_file(${resolved})`
+    if (!deny.includes(rule)) deny.push(rule)
+  }
+  return { ...(configured ?? {}), allow, ...(deny.length > 0 ? { deny } : {}) }
 }
 
 function launchConfig(
@@ -191,7 +227,7 @@ function launchConfig(
   conversation?: string
   env?: Record<string, string>
 } {
-  const permissions = mergePermissions(settings.permissions, bridge)
+  const permissions = mergePermissions(settings.permissions, bridge, request.directory)
   const agySettings: Record<string, unknown> = { ...(settings.agySettings ?? {}) }
   if (permissions) agySettings.permissions = permissions
   return {
@@ -421,7 +457,9 @@ export class AgyRunner {
 
     // Build the disposable custom agent only for a new conversation/step. A
     // continuation reuses the agent that the parked process is already running.
-    let agent: { name: string; path: string; body: string; isolated: boolean } | undefined
+    // `read_file` is included solely for staged images/media under mediaRoot();
+    // mergePermissions() denies read_file on the workspace and system paths.
+    let agent: AgentFile | undefined
     if (!continuation) {
       const body = agentBody({
         nativePrompt: settings.nativePrompt,
@@ -431,8 +469,14 @@ export class AgyRunner {
         environment: request.environment,
         tools: request.tools,
         serverName: MCP_SERVER,
+        mediaDir: mediaRoot(),
       })
-      agent = await ensureAgentFile({ sessionID, body, isolated: !settings.nativePrompt })
+      agent = await ensureAgentFile({
+        sessionID,
+        body,
+        isolated: !settings.nativePrompt,
+        tools: ["read_file"],
+      })
     }
 
     accountID ??= await this.account(request.model, previousAccount, settings.binary)
@@ -467,7 +511,14 @@ export class AgyRunner {
     if (!entry) {
       // closeEntry() removed the previous agent file. The new process uses the
       // same content-addressed name, so write it again before spawning.
-      if (agent) agent = await ensureAgentFile({ sessionID, body: agent.body, isolated: agent.isolated })
+      if (agent) {
+        agent = await ensureAgentFile({
+          sessionID,
+          body: agent.body,
+          isolated: agent.isolated,
+          tools: agent.tools,
+        })
+      }
       entry = {
         process: new AgyProcess(launch),
         configKey: key,
@@ -520,7 +571,14 @@ export class AgyRunner {
         onEvent,
       })
       const conversation = entry.process.conversationID ?? conversationID
-      const resultUsers = continuation ? (state?.users ?? users) : users
+      // Keep state.users in sync when OpenCode inserts a synthetic user message
+      // (such as "Attached media from tool result:") during a tool continuation.
+      const resultUsers =
+        continuation && state?.users
+          ? isPrefix(state.users, users) && users.length >= state.users.length
+            ? users
+            : state.users
+          : users
 
       if (outcome === "tools") {
         if (conversation) {
@@ -528,7 +586,7 @@ export class AgyRunner {
             conversationID: conversation,
             model: request.model,
             directory: request.directory,
-            users: continuation ? (state?.users ?? users) : users,
+            users: resultUsers,
             lastUsage: entry.process.stepUsage ?? state?.lastUsage,
             interrupted: false,
             updatedAt: Date.now(),

@@ -20,6 +20,7 @@ import {
 } from "../src/host.ts"
 import { desiredEntry, ensureMcpServer } from "../src/gemini.ts"
 import { sharedGateway } from "../src/gateway.ts"
+import { mergePermissions } from "../src/session-manager.ts"
 
 const tools: LanguageModelV3FunctionTool[] = [
   {
@@ -139,6 +140,17 @@ describe("agent files", () => {
     expect(text).toContain("<!-- managed by opencode-agy-agent -->")
     expect(text).toContain("<runtime_info>")
 
+    const mediaAgent = await ensureAgentFile({
+      sessionID: "ses_test",
+      body: body({ mediaDir: "/tmp/opencode/agy-agent" }),
+      isolated: true,
+      tools: ["read_file"],
+    })
+    const mediaText = await readFile(mediaAgent.path, "utf8")
+    expect(mediaText).toContain('tools: ["read_file"]')
+    expect(mediaText).toContain("/tmp/opencode/agy-agent")
+    expect(mediaAgent.name).not.toBe(agent.name)
+
     const native = await ensureAgentFile({ sessionID: "ses_test", body: body(), isolated: false })
     expect(await readFile(native.path, "utf8")).not.toContain("excludeDefaultComponents")
     expect(native.name).not.toBe(agent.name)
@@ -244,6 +256,111 @@ describe("gateway HTTP bridge", () => {
 
     expect(gateway.hasPending("session-1")).toBe(false)
   }, 15_000)
+
+  test("stages trailing synthetic tool-result media and inline tool image-data into mediaRoot", async () => {
+    const mediaDir = await mkdtemp(join(tmpdir(), "agy-gw-media-"))
+    const previous = process.env.AGY_AGENT_MEDIA_DIR
+    process.env.AGY_AGENT_MEDIA_DIR = mediaDir
+    cleanups.push(async () => {
+      if (previous === undefined) delete process.env.AGY_AGENT_MEDIA_DIR
+      else process.env.AGY_AGENT_MEDIA_DIR = previous
+    })
+
+    const gateway = new AgyToolGateway()
+    await gateway.start()
+    cleanups.push(async () => gateway.close())
+    const headers = { authorization: `Bearer ${gateway.token}`, "content-type": "application/json" }
+
+    let emitted: ToolCall | undefined
+    let release: (() => void) | undefined
+    const emittedPromise = new Promise<ToolCall>((resolve) => {
+      release = () => {
+        if (emitted) resolve(emitted)
+      }
+    })
+    gateway.register("session-media", tools, {
+      emit: (call) => {
+        emitted = call
+        release?.()
+      },
+      park: () => {},
+    })
+
+    const responsePromise = fetch(`${gateway.url}/call`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ session: "session-media", name: "shell", arguments: { command: "read" } }),
+    })
+    const call = await emittedPromise
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])
+    const promptWithMedia = [
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: call.id,
+            toolName: "read",
+            output: { type: "text", value: "Image read successfully" },
+          },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Attached media from tool result:" },
+          {
+            type: "file",
+            data: pngBytes.toString("base64"),
+            mediaType: "image/png",
+            filename: "pic.png",
+          },
+        ],
+      },
+    ] as unknown as LanguageModelV3Prompt
+
+    const resolved = gateway.resolve("session-media", promptWithMedia)
+    expect(resolved).toEqual({ resolved: 1, aborted: false })
+    const result = (await (await responsePromise).json()) as {
+      content: Array<{ type: string; text: string }>
+      isError: boolean
+    }
+    expect(result.isError).toBe(false)
+    const combined = result.content.map((c) => c.text).join("\n")
+    expect(combined).toContain("Image read successfully")
+    const match = /\[Attached image: ([^\]]+)\]/.exec(combined)
+    expect(match).not.toBeNull()
+    expect(match![1].startsWith(mediaDir)).toBe(true)
+    expect(Buffer.compare(await readFile(match![1]), pngBytes)).toBe(0)
+  }, 15_000)
+})
+
+describe("scoped read_file permissions", () => {
+  test("allows mcp + mediaRoot and denies workspace/system paths without blocking mediaRoot ancestors", () => {
+    const previous = process.env.AGY_AGENT_MEDIA_DIR
+    process.env.AGY_AGENT_MEDIA_DIR = "/tmp/opencode/agy-agent"
+    cleanups.push(async () => {
+      if (previous === undefined) delete process.env.AGY_AGENT_MEDIA_DIR
+      else process.env.AGY_AGENT_MEDIA_DIR = previous
+    })
+    const perms = mergePermissions(undefined, true, "/tmp/my-project") as {
+      allow: string[]
+      deny: string[]
+    }
+    expect(perms.allow).toContain(`mcp(${MCP_SERVER}/*)`)
+    expect(perms.allow).toContain("read_file(/tmp/opencode/agy-agent)")
+    expect(perms.deny).toContain("read_file(/tmp/my-project)")
+    expect(perms.deny).toContain("read_file(/etc)")
+    expect(perms.deny).not.toContain("read_file(/tmp)")
+
+    // When workspace is an ancestor of mediaRoot, do not add a deny that would override allow.
+    const ancestorPerms = mergePermissions(undefined, true, "/tmp/opencode") as {
+      allow: string[]
+      deny: string[]
+    }
+    expect(ancestorPerms.deny).not.toContain("read_file(/tmp/opencode)")
+  })
 })
 
 describe("shared gateway", () => {
