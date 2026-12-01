@@ -57,25 +57,25 @@ tool set and MCP configuration.
 The provider is called **Antigravity (agy)**. Pick it in the model picker:
 
 ```
-agy-agent/gemini-3.8-flash
+agy-agent/gemini-4-neon
+agy-agent/gemini-4-carbon
 agy-agent/gemini-4-hydrogen
-agy-agent/claude-sonnet-4-6
-agy-agent/claude-opus-4-6-thinking
-agy-agent/gpt-oss-120b-medium
+agy-agent/claude-opus-5-5
+agy-agent/claude-sonnet-5-5
 ```
 
 Effort tiers are collapsed into variants:
 
 ```
-agy-agent/gemini-3.8-flash#low
-agy-agent/gemini-3.8-flash#medium
-agy-agent/gemini-3.8-flash#high   (default)
-agy-agent/gemini-4-hydrogen#xhigh
+gemini-4-neon#low
+gemini-4-neon#medium
+gemini-4-neon#high   (default)
+gemini-4-hydrogen#xhigh
 ```
 
 ## What to expect
 
-- **First turn:** roughly 20–30 seconds while `agy` warms up its conversation.
+- **First turn:** a few seconds once the account is signed in. The plugin runs agy with an isolated `.gemini/config`, so personal Antigravity plugins and external MCP servers do not delay every cold start (measured on agy 1.5.20: first step ~2 s, total ~6 s, versus ~25 s with the full personal config). `nativePrompt: true` goes back to the full config and its slower starts.
 - **Later turns:** the plugin keeps one `agy` process per OpenCode session. Turns reuse it, so they are much faster. After 5 idle minutes the process is stopped (a turn waiting on a tool gets its idle timer once OpenCode stops running the session); the next turn resumes the saved agy conversation.
 - **New chat:** each OpenCode session gets its own agy conversation and its own custom-agent file.
 - **Edited / undone history:** if the OpenCode history no longer extends what agy has seen, the plugin starts a fresh agy conversation and seeds it with a bounded checkpoint of the transcript.
@@ -118,16 +118,18 @@ The tool gateway is a localhost listener with a random token, **one per OpenCode
 
 | Path | Purpose | Cleanup |
 | --- | --- | --- |
-| `~/.gemini/config/mcp_config.json` | Stable `opencode` MCP entry. A one-time backup is written as `mcp_config.json.agy-agent-backup`. | Kept by design; remove manually on uninstall. |
-| `~/.gemini/config/agents/opencode-agy-*.md` | Per-session custom agent (system prompt and tool catalog); short-lived `opencode-agy-util-*` agents for titles/compaction. Mode `0600`, marker inside the file. | Removed on `session.deleted`/session end; stale marked files older than 24h are removed on startup. |
+| `~/.local/share/opencode-agy-agent/config/mcp_config.json` | Stable `opencode` MCP entry in the plugin's isolated Antigravity config. A one-time backup of the user's file is written as `mcp_config.json.agy-agent-backup` when that config is used instead. | Kept by design; remove manually on uninstall. |
+| `~/.local/share/opencode-agy-agent/config/agents/opencode-agy-*.md` | Per-session custom agent (system prompt and tool catalog); short-lived `opencode-agy-util-*` agents for titles/compaction. Mode `0600`, marker inside the file. | Removed on `session.deleted`/session end; stale marked files older than 24h are removed on startup. |
 | `~/.local/share/opencode-agy-agent/accounts.json`, `quota.json` | Added accounts (id, email) and the last quota reading per account. No secrets. | `agy-accounts remove <id>`. |
-| `~/.local/share/opencode-agy-agent/accounts/<id>/home` | HOME of an added account; agy keeps that account's sign-in here. Links back to `~/.gemini/config`, conversations, brain and settings. | Removed with the account. |
+| `~/.local/share/opencode-agy-agent/accounts/<id>/home` | HOME of an added account; agy keeps that account's sign-in here. Links conversations, brain and settings to the shared Antigravity data and `.gemini/config` to the isolated config above. | Removed with the account. |
+
+With `nativePrompt: true` the plugin uses the user's real `~/.gemini/config` instead (and with it the personal plugins and external MCP servers, which slows cold starts). The same two rows then move under `~/.gemini/config/`.
 
 No OAuth tokens or credentials are copied, read or written by the plugin.
 
 ## Multiple accounts and quota
 
-The account `agy` is signed in to (the "system" account) is always used first. You can add more Google accounts; when the current one runs out of quota for the selected model, the turn continues on the next account that has quota, **in the same agy conversation**, without an error in OpenCode.
+The account selected in OpenCode/OpenChamber (Settings → Providers → Antigravity accounts) is used first. If it runs out of quota for the selected model, the turn continues on the next account that has quota, **in the same agy conversation**, without an error in OpenCode. Only when no account has been added is the system sign-in of `agy`/the Antigravity app used.
 
 Add an account:
 
@@ -137,9 +139,10 @@ Add an account:
 How it works, and why it survives agy updates:
 
 - Each added account runs agy with its own `HOME` and with the D-Bus session bus disabled, so agy cannot see the shared system keyring and stores that account's sign-in in its own file storage. agy runs the sign-in itself (`agy acp` → `authenticate`, Google's loopback redirect); the plugin only shows the URL. It relies only on documented behavior: HOME, the keyring fallback, `agy acp`, and `agy -p /quota`.
-- The account HOME links to the shared Antigravity data (`~/.gemini/config`, conversations, brain, settings), so `--conversation <id>` resumes the same conversation under another account.
+- The account HOME links conversations, brain and settings to the shared Antigravity data, so `--conversation <id>` resumes the same conversation under another account. Its `.gemini/config` points at the plugin's isolated config, so adding an account never changes the user's personal Antigravity setup.
 - Quota comes from agy's read-only `/quota` command (one record per line: group, window, remaining %, reset time), read per account at most every 10 minutes while you work, and after a quota error.
 - On `Individual quota reached` (or any quota / rate-limit error) the account is marked out of quota for that model group (Gemini, or Claude/GPT) until the reset time in the error, and the next account takes the turn. If nothing was shown yet, the request is sent again with a short note; otherwise agy is told to continue where it stopped.
+- Cached quota only chooses which account to try first. Once an account actually fails, **every other enabled account is tried before the turn can fail**, even if an earlier reading or a different model had marked it exhausted. A quota error without an explicit reset time cools that account down for two minutes, not an hour, so a broad or stale mark can never lock a healthy account out.
 
 ### Quota in OpenChamber
 
@@ -186,16 +189,17 @@ Settings can live in the provider block or in the plugin entry's `options`. Prov
 | `binary` | `AGY_BIN` or `agy` | Path to the Antigravity CLI. |
 | `nodeBinary` | `AGY_AGENT_NODE` or `node` | Runtime used for the MCP client. |
 | `bridge` | `true` | Use the OpenCode custom agent + MCP tool bridge. Set `false` for the legacy native-tools mode (no OpenCode tool execution). |
-| `nativePrompt` | `false` | Keep Antigravity's own prompt (and its ambient skills/rules) instead of the isolated OpenCode prompt. |
+| `nativePrompt` | `false` | Keep Antigravity's own prompt and the user's real `~/.gemini/config` (ambient skills/rules plus personal plugins and MCP servers) instead of the isolated OpenCode prompt/config. |
 | `mode` | agy's own default | `plan`, `accept-edits`, or `auto`. This is agy's own mode; OpenCode Plan is enforced by the OpenCode agent/tool set. |
 | `permissions` | none | agy `permissions` object (`allow`, `ask`, `deny`) passed as `--settings`. The bridge adds `mcp(opencode/*)` to `allow`. |
 | `settings` | none | Arbitrary `settings.json` keys passed with `--settings`. |
 | `agent` | none | Antigravity custom agent, used only when `bridge` is `false`. In bridge mode the per-session OpenCode agent file wins. |
 | `idleMinutes` | `5` | Minutes before an idle agy process is stopped. |
 | `timeoutMinutes` | `30` | Maximum wall time for one turn before it is killed. |
+| `startupTimeoutSeconds` | `45` | How long a freshly spawned agy process may take to emit its first event before the turn fails clearly. |
 | `includeHost` | `true` | Include OpenCode's agent role and project instructions in the custom-agent prompt. |
 
-Environment overrides: `AGY_BIN`, `AGY_AGENT_NODE`, `AGY_AGENT_IDLE_MINUTES`, `AGY_AGENT_TIMEOUT_MINUTES`, `AGY_AGENT_DEBUG=1` (agent-file/gateway/outcome traces), `AGY_AGENT_MEDIA_DIR` (where attached images are written; default `/tmp/opencode/agy-agent`).
+Environment overrides: `AGY_BIN`, `AGY_AGENT_NODE`, `AGY_AGENT_IDLE_MINUTES`, `AGY_AGENT_TIMEOUT_MINUTES`, `AGY_AGENT_STARTUP_TIMEOUT_SECONDS`, `AGY_AGENT_DEBUG=1` (agent-file/gateway/outcome traces), `AGY_AGENT_MEDIA_DIR` (where attached images are written; default `/tmp/opencode/agy-agent`).
 
 ## How it works
 
@@ -254,7 +258,7 @@ See [`PARITY.md`](./PARITY.md) for the full comparison. Short version:
 cd ~/.config/opencode/opencode-agy-agent
 npm install
 npm run typecheck
-npm test          # 21 unit tests; the gateway test uses a local HTTP server, no agy process
+npm test          # 43 tests across unit, accounts, gateway and snapshots
 ```
 
 Live smoke test:
@@ -263,7 +267,7 @@ Live smoke test:
 agy models
 bun -e '
   import { AgyProcess } from "./src/agy.ts"
-  const p = new AgyProcess({ cwd: "/tmp", model: "gemini-3.8-flash-low" })
+  const p = new AgyProcess({ cwd: "/tmp", model: "gemini-4-neon-low" })
   const r = await p.turn("Reply with exactly: ok", { timeoutMs: 120000 })
   console.log(r.status, r.response)
   await p.stop()
@@ -273,7 +277,7 @@ bun -e '
 Full bridge smoke test in a scratch directory:
 
 ```bash
-opencode run --standalone --model 'agy-agent/gemini-3.8-flash#low' --auto \
+opencode run --standalone --model 'agy-agent/gemini-4-neon#low' --auto \
   'Use the shell tool to count the files here, then reply COUNT=<number>.'
 ```
 

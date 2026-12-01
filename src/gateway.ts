@@ -53,7 +53,11 @@ interface Session {
   tools: readonly LanguageModelV3FunctionTool[]
   emit?: (call: ToolCall) => void
   park?: () => void
-  parkScheduled?: boolean
+  parkTimer?: ReturnType<typeof setTimeout>
+  /** True while the OpenCode step parked on pending tools and closed its stream. */
+  detached: boolean
+  /** Tool calls that arrived after the previous step closed its stream; flushed on resume. */
+  readonly queued: ToolCall[]
   readonly pending: Map<string, Pending>
 }
 
@@ -62,7 +66,7 @@ const MAX_BODY = 32 * 1024 * 1024
 // the same reason: subagents and permission prompts can run for a long time.
 export const CALL_TIMEOUT_SECONDS = 24 * 60 * 60
 const CALL_TIMEOUT = CALL_TIMEOUT_SECONDS * 1000
-const PARK_DELAY = 15
+const PARK_DELAY = 35
 
 function json(res: ServerResponse, status: number, value: unknown): void {
   const body = JSON.stringify(value)
@@ -261,19 +265,54 @@ export class AgyToolGateway {
   ): void {
     let session = this.sessions.get(sessionID)
     if (!session) {
-      session = { tools, pending: new Map() }
+      session = { tools, detached: false, queued: [], pending: new Map() }
       this.sessions.set(sessionID, session)
+    }
+    if (session.parkTimer) {
+      clearTimeout(session.parkTimer)
+      session.parkTimer = undefined
     }
     session.tools = tools
     session.emit = hooks.emit
     session.park = hooks.park
+    session.detached = false
+    if (session.queued.length > 0) {
+      const queued = session.queued.splice(0)
+      for (const call of queued) this.emitCall(session, call)
+      if (session.pending.size > 0) this.schedulePark(session)
+    }
+  }
+
+  /**
+   * Detach the current OpenCode step's stream callbacks once the step ends.
+   * When `parked` is true, any late parallel tool calls that arrive while
+   * OpenCode is executing earlier tools are queued and flushed on the next
+   * `register()` instead of being dropped or rejected.
+   */
+  finishStep(sessionID: string, parked: boolean): void {
+    const session = this.sessions.get(sessionID)
+    if (!session) return
+    if (session.parkTimer) {
+      clearTimeout(session.parkTimer)
+      session.parkTimer = undefined
+    }
+    session.emit = undefined
+    session.park = undefined
+    session.detached = parked
+    if (!parked) session.queued.length = 0
   }
 
   unregister(sessionID: string): void {
     const session = this.sessions.get(sessionID)
     if (!session) return
+    if (session.parkTimer) {
+      clearTimeout(session.parkTimer)
+      session.parkTimer = undefined
+    }
     session.emit = undefined
     session.park = undefined
+    session.detached = false
+    session.queued.length = 0
     this.sessions.delete(sessionID)
   }
 
@@ -350,17 +389,54 @@ export class AgyToolGateway {
   clear(sessionID: string, message: string): void {
     const session = this.sessions.get(sessionID)
     if (!session) return
+    if (session.parkTimer) {
+      clearTimeout(session.parkTimer)
+      session.parkTimer = undefined
+    }
     for (const call of session.pending.values()) {
       clearTimeout(call.timer)
       call.resolve(text(message, true))
     }
     session.pending.clear()
+    session.queued.length = 0
+    session.detached = false
     session.emit = undefined
     session.park = undefined
   }
 
+  private emitCall(session: Session, call: ToolCall): void {
+    try {
+      session.emit?.(call)
+    } catch (error) {
+      const pending = session.pending.get(call.id)
+      if (pending) {
+        session.pending.delete(call.id)
+        clearTimeout(pending.timer)
+        pending.resolve(text(error instanceof Error ? error.message : String(error), true))
+      }
+    }
+  }
+
+  private schedulePark(session: Session): void {
+    if (session.parkTimer) return
+    // The model may emit several parallel tool calls. Give the batch a moment
+    // to arrive before ending the OpenCode step and parking agy. Detach before
+    // invoking park() so any later parallel tool call is queued for the next
+    // step instead of being dropped into a closed stream.
+    const timer = setTimeout(() => {
+      session.parkTimer = undefined
+      const park = session.park
+      session.emit = undefined
+      session.park = undefined
+      session.detached = true
+      park?.()
+    }, PARK_DELAY)
+    timer.unref?.()
+    session.parkTimer = timer
+  }
+
   private call(session: Session, name: string, input: unknown): Promise<ToolResult> {
-    if (!session.emit) {
+    if (!session.emit && !session.detached) {
       return Promise.resolve(text("No OpenCode model step is waiting for a tool call.", true))
     }
     const id = `opencode-agy-${randomBytes(12).toString("hex")}`
@@ -372,25 +448,15 @@ export class AgyToolGateway {
       timer.unref?.()
       session.pending.set(id, { id, name, resolve, timer })
     })
-    try {
-      session.emit({ id, name, input: JSON.stringify(input ?? {}) })
-    } catch (error) {
-      const call = session.pending.get(id)
-      if (call) {
-        session.pending.delete(id)
-        clearTimeout(call.timer)
-        call.resolve(text(error instanceof Error ? error.message : String(error), true))
-      }
-    }
-    // The model may emit several parallel tool calls. Give the batch a moment
-    // to arrive before ending the OpenCode step and parking agy.
-    if (!session.parkScheduled) {
-      session.parkScheduled = true
-      const timer = setTimeout(() => {
-        session.parkScheduled = false
-        session.park?.()
-      }, PARK_DELAY)
-      timer.unref?.()
+    const call: ToolCall = { id, name, input: JSON.stringify(input ?? {}) }
+    if (session.emit) {
+      this.emitCall(session, call)
+      this.schedulePark(session)
+    } else {
+      // Arrived after the previous OpenCode step parked and closed its stream.
+      // Queue it so the next register() emits it immediately without dropping
+      // or deadlocking agy.
+      session.queued.push(call)
     }
     return promise
   }

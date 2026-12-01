@@ -15,6 +15,8 @@ export interface AgySettings {
   agySettings?: Record<string, unknown>
   idleMinutes: number
   timeoutMinutes: number
+  /** Seconds to wait for a newly spawned agy process to emit its first event. */
+  startupTimeoutSeconds?: number
   includeHost: boolean
   /** Use the OpenCode MCP tool bridge and disposable custom agent files. */
   bridge: boolean
@@ -82,6 +84,11 @@ export async function readSettings(ctx: Plugin.Context): Promise<AgySettings> {
       merged.timeoutMinutes ?? process.env.AGY_AGENT_TIMEOUT_MINUTES,
       30,
       240,
+    ),
+    startupTimeoutSeconds: positive(
+      merged.startupTimeoutSeconds ?? process.env.AGY_AGENT_STARTUP_TIMEOUT_SECONDS,
+      45,
+      300,
     ),
     includeHost: merged.includeHost !== false,
     bridge: merged.bridge !== false,

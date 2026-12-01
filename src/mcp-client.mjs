@@ -6,6 +6,7 @@
 // to the plugin's localhost gateway, which drives OpenCode's real tools.
 
 import { appendFileSync } from "node:fs"
+import http from "node:http"
 import readline from "node:readline"
 
 const debugFile = process.env.AGY_AGENT_DEBUG ? process.env.AGY_AGENT_MCP_LOG || "/tmp/opencode/agy-agent-mcp.log" : undefined
@@ -38,27 +39,65 @@ function failure(id, message) {
   send({ jsonrpc: "2.0", id, error: { code: -32000, message } })
 }
 
-async function callGateway(path, init) {
-  if (!configured) throw new Error("This agy process was not started by OpenCode (missing OPENCODE_AGY_* environment).")
-  const response = await fetch(`${gateway}${path}`, {
-    ...init,
-    headers: {
+const agent = new http.Agent({ keepAlive: true })
+
+function callGateway(path, init) {
+  if (!configured) {
+    return Promise.reject(new Error("This agy process was not started by OpenCode (missing OPENCODE_AGY_* environment)."))
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
+    const url = new URL(`${gateway}${path}`)
+    const bodyText = typeof init?.body === "string" ? init.body : undefined
+    const headers = {
       "content-type": "application/json",
       authorization: `Bearer ${token}`,
+      ...(bodyText !== undefined ? { "content-length": Buffer.byteLength(bodyText) } : {}),
       ...(init?.headers ?? {}),
-    },
-  })
-  if (!response.ok) {
-    let detail = response.statusText
-    try {
-      const body = await response.json()
-      if (body && typeof body.error === "string") detail = body.error
-    } catch {
-      // keep status text
     }
-    throw new Error(`OpenCode agy gateway: ${detail}`)
-  }
-  return response.json()
+    // Use node:http with timeout: 0 instead of fetch()/undici, whose 300s
+    // headersTimeout aborts long-running OpenCode tools (subagents, prompts).
+    const req = http.request(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname,
+        port: url.port,
+        path: `${url.pathname}${url.search}`,
+        method: init?.method || "GET",
+        headers,
+        agent,
+        timeout: 0,
+      },
+      (res) => {
+        res.setEncoding("utf8")
+        let raw = ""
+        res.on("data", (chunk) => {
+          raw += chunk
+        })
+        res.on("end", () => {
+          let parsed
+          try {
+            parsed = raw ? JSON.parse(raw) : undefined
+          } catch {
+            parsed = undefined
+          }
+          const status = res.statusCode ?? 0
+          if (status < 200 || status >= 300) {
+            const detail =
+              parsed && typeof parsed.error === "string"
+                ? parsed.error
+                : res.statusMessage || `HTTP ${status}`
+            rejectPromise(new Error(`OpenCode agy gateway: ${detail}`))
+            return
+          }
+          resolvePromise(parsed)
+        })
+      },
+    )
+    req.setTimeout(0)
+    req.on("error", (error) => rejectPromise(error))
+    if (bodyText !== undefined) req.write(bodyText)
+    req.end()
+  })
 }
 
 async function listTools() {
@@ -142,4 +181,8 @@ rl.on("line", (line) => {
   }
   // Ignore notifications and unknown methods without an id.
   if (id !== undefined) failure(id, `Unsupported MCP method: ${message.method}`)
+})
+rl.on("close", () => {
+  agent.destroy()
+  process.exit(0)
 })

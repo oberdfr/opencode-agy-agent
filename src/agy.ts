@@ -85,11 +85,19 @@ export interface AgyLaunch {
   settings?: Record<string, unknown>
   /** Extra environment for agy (and therefore its MCP client children). */
   env?: Record<string, string>
+  /**
+   * Whether to strip ambient Google/Gemini API-key env vars. Defaults to
+   * `Boolean(env?.HOME)`; set `false` for the system sign-in when it uses a
+   * lightweight HOME wrapper solely to isolate `.gemini/config`.
+   */
+  stripAmbientAuth?: boolean
 }
 
 export interface AgyTurnOptions {
   signal?: AbortSignal
   timeoutMs?: number
+  /** Fail fast if a freshly spawned agy process emits no event within this window. */
+  startupTimeoutMs?: number
   onEvent?: (event: AgyEvent) => void
 }
 
@@ -197,13 +205,13 @@ const STRIPPED_ISOLATED_ENV = new Set([
 export function buildAgyEnv(
   extra?: Record<string, string>,
   base: NodeJS.ProcessEnv = process.env,
+  stripAmbientAuth: boolean = Boolean(extra?.HOME),
 ): NodeJS.ProcessEnv {
-  const isolated = Boolean(extra?.HOME)
   const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(base)) {
     const upper = key.toUpperCase()
     if (upper === "CHROME_CRASHPAD_PIPE_NAME") continue
-    if (isolated && STRIPPED_ISOLATED_ENV.has(upper)) continue
+    if (stripAmbientAuth && STRIPPED_ISOLATED_ENV.has(upper)) continue
     env[key] = value
   }
   return {
@@ -225,6 +233,13 @@ export function classifyAgyFailure(message: string): AgyError {
     return new AgyError(
       "agy.corrupt_conversation",
       "Antigravity's saved conversation has an invalid thinking signature and needs a fresh session.",
+      message,
+    )
+  }
+  if (/\bconversation\s+"?[^"\n]+"?\s+not found\b|\btrajectory not found\b/i.test(message)) {
+    return new AgyError(
+      "agy.missing_conversation",
+      "Antigravity CLI could not find the saved conversation and needs a fresh session.",
       message,
     )
   }
@@ -275,8 +290,11 @@ interface Turn {
   result?: AgyResult
   error?: Error
   parked: boolean
+  receivedEvent: boolean
   onEvent?: (event: AgyEvent) => void
+  timeoutMs?: number
   timer?: ReturnType<typeof setTimeout>
+  startupTimer?: ReturnType<typeof setTimeout>
 }
 
 /**
@@ -289,6 +307,7 @@ export class AgyProcess {
   private reader?: Interface
   private active?: Turn
   private exiting = false
+  private ready = false
   private stderr = ""
   private lastError?: Error
   private closed?: Promise<void>
@@ -330,11 +349,12 @@ export class AgyProcess {
     const binary = this.launch.binary || process.env.AGY_BIN || "agy"
     const child = spawn(binary, agyArgs(this.launch), {
       cwd: this.launch.cwd,
-      env: buildAgyEnv(this.launch.env),
+      env: buildAgyEnv(this.launch.env, process.env, this.launch.stripAmbientAuth),
       stdio: ["pipe", "pipe", "pipe"],
     })
     this.child = child
     this.exiting = false
+    this.ready = false
     this.stderr = ""
     this.lastError = undefined
     this.closed = new Promise((resolve) => {
@@ -385,6 +405,7 @@ export class AgyProcess {
   private onLine(line: string): void {
     const event = parseLine(line)
     if (!event) return
+    this.ready = true
     if (event.event === "init") {
       this.conversationID = event.conversation_id
     }
@@ -396,6 +417,11 @@ export class AgyProcess {
     }
     const turn = this.active
     if (!turn) return
+    turn.receivedEvent = true
+    if (turn.startupTimer) {
+      clearTimeout(turn.startupTimer)
+      turn.startupTimer = undefined
+    }
     turn.events.push(event)
     if (event.event === "result") {
       turn.result = event.result
@@ -405,9 +431,28 @@ export class AgyProcess {
     turn.wake = undefined
   }
 
+  private armTurnTimer(turn: Turn): void {
+    if (turn.timer) clearTimeout(turn.timer)
+    turn.timer = undefined
+    if (!turn.timeoutMs || turn.timeoutMs <= 0) return
+    turn.timer = setTimeout(() => {
+      if (this.active !== turn || turn.parked || turn.result !== undefined || turn.error !== undefined) return
+      this.failTurn(
+        new AgyError(
+          "agy.timeout",
+          `Antigravity CLI did not finish within ${Math.round(turn.timeoutMs! / 1000)} seconds.`,
+        ),
+      )
+      this.stop().catch(() => {})
+    }, turn.timeoutMs)
+    turn.timer.unref?.()
+  }
+
   private clearTurnTimers(turn: Turn): void {
     if (turn.timer) clearTimeout(turn.timer)
     turn.timer = undefined
+    if (turn.startupTimer) clearTimeout(turn.startupTimer)
+    turn.startupTimer = undefined
   }
 
   private failTurn(error: Error): void {
@@ -426,24 +471,36 @@ export class AgyProcess {
    */
   begin(text: string, options: AgyTurnOptions = {}): void {
     if (this.busy) throw new AgyError("agy.busy", "Antigravity CLI is already running a turn.")
+    const cold = !this.ready
     this.start()
     const child = this.child
     if (!child) throw new AgyError("agy.spawn", "Antigravity CLI did not start.")
-    const turn: Turn = { events: [], parked: false, onEvent: options.onEvent }
+    const turn: Turn = {
+      events: [],
+      parked: false,
+      receivedEvent: false,
+      onEvent: options.onEvent,
+      timeoutMs: options.timeoutMs,
+    }
     this.active = turn
     this.stepUsageValue = undefined
 
-    if (options.timeoutMs && options.timeoutMs > 0) {
-      turn.timer = setTimeout(() => {
+    this.armTurnTimer(turn)
+    if (cold && options.startupTimeoutMs && options.startupTimeoutMs > 0) {
+      turn.startupTimer = setTimeout(() => {
+        if (this.active !== turn || turn.receivedEvent || turn.parked || turn.result !== undefined || turn.error !== undefined) {
+          return
+        }
         this.failTurn(
           new AgyError(
-            "agy.timeout",
-            `Antigravity CLI did not finish within ${Math.round(options.timeoutMs! / 1000)} seconds.`,
+            "agy.startup_timeout",
+            `Antigravity CLI did not start within ${Math.round(options.startupTimeoutMs! / 1000)} seconds.`,
+            this.stderr.trim() || undefined,
           ),
         )
         this.stop().catch(() => {})
-      }, options.timeoutMs)
-      turn.timer.unref?.()
+      }, options.startupTimeoutMs)
+      turn.startupTimer.unref?.()
     }
     try {
       child.stdin.write(userMessage(text))
@@ -509,13 +566,21 @@ export class AgyProcess {
     const turn = this.active
     if (!turn || turn.result !== undefined || turn.error !== undefined) return
     turn.parked = true
+    // Pause turn timers while OpenCode executes the tool (subagents, prompts,
+    // or user approvals can run longer than a model turn timeout).
+    this.clearTurnTimers(turn)
     turn.wake?.()
     turn.wake = undefined
   }
 
   /** Continue a parked turn after OpenCode released its tool results. */
   resume(): void {
-    if (this.active) this.active.parked = false
+    const turn = this.active
+    if (!turn) return
+    turn.parked = false
+    if (turn.result === undefined && turn.error === undefined) {
+      this.armTurnTimer(turn)
+    }
   }
 
   /** Run one complete turn without the MCP bridge (one-shot requests). */

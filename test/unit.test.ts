@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { agyArgs, buildAgyEnv, classifyAgyFailure, userMessage } from "../src/agy.ts"
-import { instructionsFromSystem, toolCatalog } from "../src/host.ts"
+import { cleanupAgentFiles, ensureAgentFile, instructionsFromSystem, toolCatalog } from "../src/host.ts"
 import { FALLBACK_MODELS, groupModels } from "../src/models.ts"
-import { mkdtemp, readFile } from "node:fs/promises"
+import { existsSync } from "node:fs"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { checkpoint, isPrefix, prepareCheckpoint } from "../src/prompt.ts"
@@ -18,11 +19,11 @@ describe("model catalog", () => {
     expect(hydrogen!.variants.map((variant) => variant.id)).toEqual(["low", "medium", "high", "xhigh"])
     expect(hydrogen!.name).toBe("Gemini 4 Hydrogen")
 
-    const flash = models.find((model) => model.id === "gemini-3.8-flash")
-    expect(flash!.variants.map((variant) => variant.modelID)).toEqual([
-      "gemini-3.8-flash-low",
-      "gemini-3.8-flash-medium",
-      "gemini-3.8-flash-high",
+    const carbon = models.find((model) => model.id === "gemini-4-carbon")
+    expect(carbon!.variants.map((variant) => variant.modelID)).toEqual([
+      "gemini-4-carbon-low",
+      "gemini-4-carbon-medium",
+      "gemini-4-carbon-high",
     ])
   })
 
@@ -94,6 +95,10 @@ describe("failure classification", () => {
     expect(
       classifyAgyFailure("messages.2.content.1.thinking.signature: Field required").code,
     ).toBe("agy.corrupt_conversation")
+    expect(
+      classifyAgyFailure('conversation "4f4e6a4c" not found').code,
+    ).toBe("agy.missing_conversation")
+    expect(classifyAgyFailure("trajectory not found").code).toBe("agy.missing_conversation")
     const verify = classifyAgyFailure(
       'PERMISSION_DENIED: {"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/verify/123"}}]}}',
     )
@@ -122,6 +127,31 @@ describe("failure classification", () => {
     expect(system.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true")
     expect(system.CHROME_CRASHPAD_PIPE_NAME).toBeUndefined()
     expect(system.GEMINI_API_KEY).toBe("ambient-key")
+
+    // The system account uses a HOME wrapper only to isolate `.gemini/config`;
+    // it keeps the caller's ambient auth and D-Bus keyring.
+    const systemIsolated = buildAgyEnv({ HOME: "/tmp/system-home" }, base, false)
+    expect(systemIsolated.GEMINI_API_KEY).toBe("ambient-key")
+    expect(systemIsolated.HOME).toBe("/tmp/system-home")
+  })
+
+  test("agent files are written to the config directory agy actually reads", async () => {
+    const configDir = await mkdtemp(join(tmpdir(), "agy-config-"))
+    const agent = await ensureAgentFile({
+      sessionID: "ses-agent-dir",
+      body: "You are a test agent.",
+      isolated: true,
+      tools: ["read_file"],
+      configDir,
+    })
+    expect(agent.path.startsWith(join(configDir, "agents"))).toBe(true)
+    const text = await readFile(agent.path, "utf8")
+    expect(text).toContain("excludeDefaultComponents: true")
+    expect(text).toContain('tools: ["read_file"]')
+    expect(existsSync(agent.path)).toBe(true)
+    await cleanupAgentFiles(0, () => false, configDir)
+    expect(existsSync(agent.path)).toBe(false)
+    await rm(configDir, { recursive: true, force: true })
   })
 })
 

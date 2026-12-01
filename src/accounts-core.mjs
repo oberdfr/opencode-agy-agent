@@ -24,7 +24,7 @@
 import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { existsSync } from "node:fs"
-import { chmod, lstat, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, readFile, readdir, readlink, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 
@@ -40,6 +40,21 @@ export function dataRoot() {
     ? process.env.XDG_DATA_HOME
     : join(homedir(), ".local", "share")
   return join(base, "opencode-agy-agent")
+}
+
+/**
+ * Isolated Antigravity config directory (`mcp_config.json` + `agents/` only).
+ * Keeps spawned `agy` processes from loading the user's personal Antigravity
+ * plugins and external MCP servers on every cold start (which otherwise adds
+ * 20+ seconds or hangs when an external MCP server is unreachable).
+ */
+export function managedConfigDir() {
+  return join(dataRoot(), "config")
+}
+
+/** Lightweight HOME wrapper for the system sign-in when isolated config is used. */
+export function systemHome() {
+  return join(dataRoot(), "system-home")
 }
 
 /** The user's real Antigravity directory (shared by every account). */
@@ -150,10 +165,14 @@ export async function listAccounts() {
 
 /**
  * Environment for an agy process that must run as `id`. The system account
- * runs with the caller's environment unchanged.
+ * runs with the caller's environment unchanged unless `isolatedConfig` is set
+ * (which points HOME at `systemHome()` so agy skips personal plugins/MCPs
+ * while still keeping the real D-Bus keyring and `antigravity-cli` data).
  */
-export function accountEnv(id) {
-  if (!id || id === SYSTEM_ACCOUNT) return {}
+export function accountEnv(id, options = {}) {
+  if (!id || id === SYSTEM_ACCOUNT) {
+    return options?.isolatedConfig ? { HOME: systemHome() } : {}
+  }
   const home = accountHome(id)
   return {
     HOME: home,
@@ -176,8 +195,11 @@ export function accountEnv(id) {
 
 async function ensureLink(link, target, kind) {
   try {
-    await lstat(link)
-    return
+    const info = await lstat(link)
+    if (!info.isSymbolicLink()) return
+    const current = await readlink(link).catch(() => undefined)
+    if (current === target) return
+    await unlink(link).catch(() => {})
   } catch {
     // missing: create below
   }
@@ -190,16 +212,21 @@ async function ensureLink(link, target, kind) {
 }
 
 /**
- * Create (or repair) an account HOME. Only data that conversations need to
- * survive a switch is linked to the real Antigravity directory; the sign-in
- * itself stays in the account HOME.
+ * Create (or repair) an account HOME. Conversations/brain/knowledge/settings
+ * are linked to the real Antigravity directory so conversations survive an
+ * account switch, while `.gemini/config` defaults to `managedConfigDir()` so
+ * spawned agy processes never load slow/hanging personal plugins or external
+ * MCP servers. Pass `{ shareRealConfig: true }` only when nativePrompt mode
+ * explicitly wants the user's personal `~/.gemini/config`.
  */
-export async function prepareHome(id) {
+export async function prepareHome(id, options = {}) {
   const home = accountHome(id)
   const real = realGeminiDir()
+  const configTarget = options?.shareRealConfig ? join(real, "config") : managedConfigDir()
   await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true, mode: 0o700 })
   await chmod(join(accountsDir(), id), 0o700).catch(() => {})
-  await ensureLink(join(home, ".gemini", "config"), join(real, "config"), "dir")
+  await mkdir(configTarget, { recursive: true })
+  await ensureLink(join(home, ".gemini", "config"), configTarget, "dir")
   for (const name of ["conversations", "brain", "knowledge"]) {
     await ensureLink(join(home, ".gemini", "antigravity-cli", name), join(real, "antigravity-cli", name), "dir")
   }
@@ -208,6 +235,22 @@ export async function prepareHome(id) {
     join(real, "antigravity-cli", "settings.json"),
     "file",
   )
+  return home
+}
+
+/**
+ * Create (or repair) the lightweight HOME wrapper used for the system account
+ * in isolated-config mode (and for `/quota` / `models`). Links `antigravity-cli`
+ * directly to the user's real directory and `config` to `managedConfigDir()`.
+ */
+export async function prepareSystemHome() {
+  const home = systemHome()
+  const real = realGeminiDir()
+  const configTarget = managedConfigDir()
+  await mkdir(join(home, ".gemini"), { recursive: true, mode: 0o700 })
+  await mkdir(configTarget, { recursive: true })
+  await ensureLink(join(home, ".gemini", "config"), configTarget, "dir")
+  await ensureLink(join(home, ".gemini", "antigravity-cli"), join(real, "antigravity-cli"), "dir")
   return home
 }
 
@@ -291,7 +334,9 @@ const STRIPPED_ISOLATED_ENV = new Set([
 ])
 
 function cleanSpawnEnv(extra) {
-  const isolated = Boolean(extra?.HOME)
+  const isolated = Boolean(
+    extra?.AGY_ACP_FORCE_FILE_STORAGE || extra?.DBUS_SESSION_BUS_ADDRESS === "disabled:",
+  )
   const out = {}
   for (const [key, value] of Object.entries(process.env)) {
     const upper = key.toUpperCase()
@@ -358,8 +403,9 @@ const NEEDS_AUTH = /authentication required|not logged in|please visit the url t
 /** Read one account's quota with agy's own `/quota` command. */
 export async function fetchQuota(id, options = {}) {
   const binary = options.binary || process.env.AGY_BIN || "agy"
-  const env = accountEnv(id)
   if (id && id !== SYSTEM_ACCOUNT) await prepareHome(id)
+  else await prepareSystemHome()
+  const env = accountEnv(id, { isolatedConfig: true })
   const result = await runAgy(binary, ["-p", "/quota"], env, options.timeoutMs ?? 60_000, (out) => NEEDS_AUTH.test(out))
   const fetchedAt = Date.now()
   if (NEEDS_AUTH.test(result.stdout) || NEEDS_AUTH.test(result.stderr)) {
@@ -489,9 +535,10 @@ export async function markUnavailable(id, reason, message) {
 
 /** Record that `id` ran out of quota for `model`'s group. */
 export async function markExhausted(id, model, message) {
-  // A plain rate limit is short-lived; a quota without a stated reset is
-  // retried after an hour (a fresh /quota reading clears it sooner).
-  const delay = parseResetDelay(message) ?? (/quota/i.test(String(message || "")) ? 60 * 60 * 1000 : 2 * 60 * 1000)
+  // Only an explicit reset time is trusted for a long cooldown. A generic 429
+  // (or a rate limit on a different model) is retried after two minutes, so a
+  // broad or wrong mark can never lock an account out for an hour.
+  const delay = parseResetDelay(message) ?? 2 * 60 * 1000
   const until = Date.now() + delay
   await updateQuotaCache((current) => {
     const entry = current.accounts[id] ?? { ok: true, windows: [], fetchedAt: 0 }
@@ -527,6 +574,12 @@ export function accountAvailable(entry, model, now = Date.now()) {
  * Pick the account for a new agy turn. Keeps the current account while it has
  * quota for the model; otherwise the first other enabled account that has.
  * Returns undefined when no account is known to have quota.
+ *
+ * `force` is for retrying after an account actually failed: cached quota data
+ * then only chooses the order. A cached "exhausted" can be stale or mean a
+ * different model, and it must never stop the turn from trying an account that
+ * might still serve it — otherwise one bad mark silently turns into a turn
+ * failure even though another account is healthy.
  */
 export async function chooseAccount(model, options = {}) {
   const accounts = (await listAccounts()).filter((account) => !account.disabled)
@@ -539,7 +592,9 @@ export async function chooseAccount(model, options = {}) {
     ...preferred.flatMap((id) => accounts.filter((account) => account.id === id)),
     ...accounts.filter((account) => !preferred.includes(account.id)),
   ].filter((account, index, list) => !exclude.has(account.id) && list.indexOf(account) === index)
-  return ordered.find((account) => accountAvailable(cache.accounts[account.id], model))
+  const available = ordered.find((account) => accountAvailable(cache.accounts[account.id], model))
+  if (available) return available
+  return options.force ? ordered[0] : undefined
 }
 
 /**

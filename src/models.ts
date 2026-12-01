@@ -8,6 +8,7 @@
 
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
+import { buildAgyEnv } from "./agy.js"
 
 const run = promisify(execFile)
 
@@ -26,7 +27,7 @@ export interface AgyModel {
   output: number
 }
 
-/** Used until the first `agy models` answer; the Pro catalog of agy 1.5.13. */
+/** Used until the first `agy models` answer; the Pro catalog of agy 1.5.20. */
 export const FALLBACK_MODELS: RawModel[] = [
   { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
   { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
@@ -35,23 +36,19 @@ export const FALLBACK_MODELS: RawModel[] = [
   { id: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
   { id: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
   { id: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
-  { id: "gemini-4-argon-medium", name: "Gemini 4 Argon (Medium)" },
-  { id: "gemini-4-argon-high", name: "Gemini 4 Argon (High)" },
-  { id: "gemini-4-argon-low", name: "Gemini 4 Argon (Low)" },
   { id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
   { id: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
   { id: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
   { id: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
-  { id: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" },
-  { id: "gemini-3.8-flash-medium", name: "Gemini 3.8 Flash (Medium)" },
-  { id: "gemini-3.8-flash-low", name: "Gemini 3.8 Flash (Low)" },
+  { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+  { id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+  { id: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
   { id: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
   { id: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
   { id: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
   { id: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
   { id: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
   { id: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
-  { id: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
 ]
 
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const
@@ -151,12 +148,13 @@ export async function discoverModels(
   binary = "agy",
   timeoutMs = 45_000,
   env?: Record<string, string>,
+  stripAmbientAuth?: boolean,
 ): Promise<RawModel[]> {
   const { stdout, stderr } = await run(binary, ["models"], {
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
     windowsHide: true,
-    env: { ...process.env, ...env },
+    env: buildAgyEnv(env, process.env, stripAmbientAuth),
   })
   const text = `${stdout}\n${stderr}`
   const found: RawModel[] = []

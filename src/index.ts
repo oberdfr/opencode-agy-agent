@@ -13,6 +13,9 @@ import { classifyAgyFailure } from "./agy.js"
 import {
   SYSTEM_ACCOUNT,
   accountEnv,
+  managedConfigDir,
+  prepareHome,
+  prepareSystemHome,
   readQuotaCache,
   readRegistry,
   refreshQuotas,
@@ -232,6 +235,8 @@ export default Plugin.define({
 
     const settings = await readSettings(ctx)
     const clientPath = fileURLToPath(new URL("./mcp-client.mjs", import.meta.url))
+    const isolatedConfig = settings.bridge && !settings.nativePrompt
+    const configDir = isolatedConfig ? managedConfigDir() : undefined
     // One gateway per server process, shared by every location's instance and
     // kept across reloads; see sharedGateway().
     let gateway: AgyToolGateway | undefined
@@ -239,7 +244,7 @@ export default Plugin.define({
     if (settings.bridge) {
       try {
         gateway = await sharedGateway()
-        const mcp = await ensureMcpServer({ clientPath, command: settings.nodeBinary })
+        const mcp = await ensureMcpServer({ clientPath, command: settings.nodeBinary, configDir })
         bridge = gateway.available && mcp.ok
         if (!mcp.ok) console.error("[agy-agent] OpenCode tool bridge disabled:", mcp.error)
       } catch (error) {
@@ -252,6 +257,7 @@ export default Plugin.define({
       gateway = new Gateway()
     }
     const runner = new AgyRunner(ctx, store, () => readSettings(ctx), gateway, bridge, selectedAccount)
+    void cleanupAgentFiles(undefined, AgyRunner.agentPathInUse, managedConfigDir()).catch(() => {})
     void cleanupAgentFiles(undefined, AgyRunner.agentPathInUse).catch(() => {})
 
     await ctx.aisdk.hook(
@@ -316,12 +322,23 @@ export default Plugin.define({
       { providerID: PROVIDER_ID },
     )
 
+    const cleanAccountEnv = async (account: string): Promise<{ env: Record<string, string>; strip: boolean }> => {
+      const current = await readSettings(ctx)
+      if (account === SYSTEM_ACCOUNT) {
+        await prepareSystemHome().catch(() => {})
+        return { env: accountEnv(SYSTEM_ACCOUNT, { isolatedConfig: true }), strip: false }
+      }
+      await prepareHome(account, { shareRealConfig: current.nativePrompt }).catch(() => {})
+      return { env: accountEnv(account), strip: true }
+    }
+
     let refreshing: Promise<void> | undefined
     const refresh = (): Promise<void> =>
       (refreshing ??= (async () => {
         const settings = await readSettings(ctx)
         const account = await catalogAccountNow()
-        const raw = await discoverModels(settings.binary, 45_000, accountEnv(account))
+        const { env, strip } = await cleanAccountEnv(account)
+        const raw = await discoverModels(settings.binary, 45_000, env, strip)
         if (raw.length === 0) return
         catalog = groupModels(raw)
         catalogAccount = account
@@ -342,7 +359,9 @@ export default Plugin.define({
       if (!connection) return
       try {
         const settings = await readSettings(ctx)
-        const raw = await discoverModels(settings.binary, 25_000, accountEnv(await catalogAccountNow()))
+        const account = await catalogAccountNow()
+        const { env, strip } = await cleanAccountEnv(account)
+        const raw = await discoverModels(settings.binary, 25_000, env, strip)
         if (raw.length === 0) throw new Error("`agy models` returned no models")
         await ctx.integration.connection.status({
           integrationID: INTEGRATION_ID,

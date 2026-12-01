@@ -19,6 +19,7 @@ import {
   accountEnv,
   chooseAccount,
   listAccounts,
+  managedConfigDir,
   markExhausted,
   markUnavailable,
   refreshQuotas,
@@ -253,6 +254,16 @@ function launchEnv(...parts: Array<Record<string, string> | undefined>): Record<
 }
 
 /**
+ * Where the disposable agent file must live: the config directory agy actually
+ * reads. Account HOMEs link `.gemini/config` to the managed config, so the file
+ * must not be written to the user's real `~/.gemini/config` (agy would answer
+ * `unknown agent` and exit).
+ */
+function agentFileDir(settings: AgySettings): string | undefined {
+  return settings.nativePrompt ? undefined : managedConfigDir()
+}
+
+/**
  * The account for a new agy process: the one selected in OpenCode/OpenChamber
  * while it has quota for the model, otherwise the session's current one, then
  * the next account that has quota. Never follows an account change made in
@@ -476,6 +487,7 @@ export class AgyRunner {
         body,
         isolated: !settings.nativePrompt,
         tools: ["read_file"],
+        configDir: agentFileDir(settings),
       })
     }
 
@@ -517,6 +529,7 @@ export class AgyRunner {
           body: agent.body,
           isolated: agent.isolated,
           tools: agent.tools,
+          configDir: agent.configDir,
         })
       }
       entry = {
@@ -602,6 +615,9 @@ export class AgyRunner {
         entry.parkedAt = Date.now()
         // A parked turn is still busy: do not start the idle timer until the
         // tool result continues it (or a reaper stops an abandoned session).
+        // Detach this step's stream now; a late parallel tool call is queued
+        // and flushed by the next register() instead of hitting a closed stream.
+        this.gateway.finishStep(sessionID, true)
         return { kind: "tools", usage: step, conversationID: conversation }
       }
 
@@ -635,7 +651,7 @@ export class AgyRunner {
           } else {
             await markUnavailable(accountID, classified.code, classified.message).catch(() => {})
           }
-          const next = await chooseAccount(request.model, { exclude: tried }).catch(() => undefined)
+          const next = await chooseAccount(request.model, { exclude: tried, force: true }).catch(() => undefined)
           if (next) {
             if (process.env.AGY_AGENT_DEBUG) {
               console.error(
@@ -722,6 +738,7 @@ export class AgyRunner {
       entry.reportedSum = undefined
       entry.parkedAt = undefined
       this.armIdle(sessionID, entry, settings.idleMinutes)
+      this.gateway.finishStep(sessionID, false)
       return { kind: "result", result, usage, conversationID: conversation }
     } catch (error) {
       if (
@@ -928,6 +945,7 @@ export class AgyRunner {
           body: utilityBody(request.prompt),
           isolated: true,
           unique: true,
+          configDir: agentFileDir(settings),
         })
       : undefined
     const createdConversations: Array<{ conversationID: string; accountID: string }> = []
@@ -956,7 +974,7 @@ export class AgyRunner {
             } else {
               await markUnavailable(accountID, classified.code, classified.message).catch(() => {})
             }
-            const next = await chooseAccount(request.model, { exclude: tried }).catch(() => undefined)
+            const next = await chooseAccount(request.model, { exclude: tried, force: true }).catch(() => undefined)
             if (next) {
               await setActiveAccount(next.id).catch(() => {})
               accountID = next.id

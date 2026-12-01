@@ -29,8 +29,8 @@ interface McpConfig {
   [key: string]: unknown
 }
 
-export function mcpConfigPath(): string {
-  return join(geminiDir(), "config", "mcp_config.json")
+export function mcpConfigPath(configDir?: string): string {
+  return join(configDir ?? join(geminiDir(), "config"), "mcp_config.json")
 }
 
 /** Absolute path of an executable on PATH, so the entry does not depend on agy's PATH. */
@@ -56,9 +56,9 @@ export async function resolveExecutable(command: string): Promise<string | undef
   return undefined
 }
 
-async function read(): Promise<McpConfig | undefined> {
+async function read(path: string): Promise<McpConfig | undefined> {
   try {
-    const value = JSON.parse(await readFile(mcpConfigPath(), "utf8")) as unknown
+    const value = JSON.parse(await readFile(path, "utf8")) as unknown
     if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
     return value as McpConfig
   } catch (error) {
@@ -67,8 +67,7 @@ async function read(): Promise<McpConfig | undefined> {
   }
 }
 
-async function write(config: McpConfig): Promise<void> {
-  const path = mcpConfigPath()
+async function write(path: string, config: McpConfig): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   // One backup of the user's original file; never overwritten later.
   await copyFile(path, `${path}.agy-agent-backup`, constants.COPYFILE_EXCL).catch(() => {})
@@ -121,17 +120,19 @@ export function desiredEntry(clientPath: string, command: string): McpServerEntr
 export async function ensureMcpServer(input: {
   clientPath: string
   command: string
+  configDir?: string
 }): Promise<{ ok: boolean; error?: string; entry?: McpServerEntry }> {
+  const path = mcpConfigPath(input.configDir)
   const command = await resolveExecutable(input.command)
   if (!command) return { ok: false, error: `${input.command} was not found on PATH. Install Node.js or set nodeBinary.` }
   const entry = desiredEntry(input.clientPath, command)
   let config: McpConfig | undefined
   try {
-    config = await read()
+    config = await read(path)
   } catch (error) {
-    return { ok: false, error: `Could not read ${mcpConfigPath()}: ${error instanceof Error ? error.message : String(error)}` }
+    return { ok: false, error: `Could not read ${path}: ${error instanceof Error ? error.message : String(error)}` }
   }
-  if (!config) return { ok: false, error: `${mcpConfigPath()} is not a JSON object` }
+  if (!config) return { ok: false, error: `${path} is not a JSON object` }
   const servers =
     config.mcpServers && typeof config.mcpServers === "object" && !Array.isArray(config.mcpServers)
       ? (config.mcpServers as Record<string, unknown>)
@@ -140,7 +141,7 @@ export async function ensureMcpServer(input: {
   if (existing !== undefined && !isOurs(existing, input.clientPath)) {
     return {
       ok: false,
-      error: `${mcpConfigPath()} already has an MCP server named "${MCP_SERVER}" that this plugin did not create`,
+      error: `${path} already has an MCP server named "${MCP_SERVER}" that this plugin did not create`,
     }
   }
   let changed = false
@@ -157,9 +158,9 @@ export async function ensureMcpServer(input: {
   if (!changed) return { ok: true, entry }
   config.mcpServers = servers
   try {
-    await write(config)
+    await write(path, config)
     return { ok: true, entry }
   } catch (error) {
-    return { ok: false, error: `Could not write ${mcpConfigPath()}: ${error instanceof Error ? error.message : String(error)}` }
+    return { ok: false, error: `Could not write ${path}: ${error instanceof Error ? error.message : String(error)}` }
   }
 }

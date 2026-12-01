@@ -100,9 +100,21 @@ describe("multiple accounts", () => {
     expect(env.HOME).toBe(join(root, "data", "accounts", "acct-test0001", "home"))
     expect(env.DBUS_SESSION_BUS_ADDRESS).toBe("disabled:")
     expect(core.accountEnv(core.SYSTEM_ACCOUNT)).toEqual({})
+    expect(core.accountEnv(core.SYSTEM_ACCOUNT, { isolatedConfig: true })).toEqual({
+      HOME: join(root, "data", "system-home"),
+    })
     const home = await core.prepareHome("acct-test0001")
     const { readlink } = await import("node:fs/promises")
+    // Isolated config: the account never loads the user's personal
+    // Antigravity plugins or external MCP servers.
+    expect(await readlink(join(home, ".gemini", "config"))).toBe(join(root, "data", "config"))
+    await core.prepareHome("acct-test0001", { shareRealConfig: true })
     expect(await readlink(join(home, ".gemini", "config"))).toBe(join(root, "gemini", "config"))
+    const system = await core.prepareSystemHome()
+    expect(await readlink(join(system, ".gemini", "config"))).toBe(join(root, "data", "config"))
+    expect(await readlink(join(system, ".gemini", "antigravity-cli"))).toBe(
+      join(root, "gemini", "antigravity-cli"),
+    )
     expect(await readlink(join(home, ".gemini", "antigravity-cli", "conversations"))).toBe(
       join(root, "gemini", "antigravity-cli", "conversations"),
     )
@@ -187,6 +199,74 @@ describe("multiple accounts", () => {
       await runner.stopAll()
       await gateway.close?.()
     }
+  })
+
+  /**
+   * A quota reading can be wrong or over-broad (a rate limit from one model,
+   * a stale /quota answer, a generic 429). It must only steer which account is
+   * tried first: once an account actually fails, every other enabled account
+   * is still tried before the turn can fail.
+   */
+  async function markEveryAccountExhausted(): Promise<void> {
+    const now = Date.now()
+    const entry = {
+      ok: true,
+      fetchedAt: now,
+      exhausted: { "Gemini Models": now + 60 * 60_000 },
+      windows: [],
+    }
+    await writeFile(
+      join(root, "data", "quota.json"),
+      JSON.stringify({
+        active: "acct-test0001",
+        selected: "acct-test0001",
+        accounts: { "acct-test0001": entry, "acct-test0002": entry },
+      }),
+    )
+  }
+
+  test("a stale quota cache never stops failover from trying the next account", async () => {
+    await markEveryAccountExhausted()
+    const before = (await entries()).length
+    const { runner, gateway } = await makeRunner("acct-test0001")
+    const events: string[] = []
+    try {
+      const output = await runner.run(request("ses_stale_cache", events) as never)
+      expect(output.kind).toBe("result")
+      expect(output.result?.status).toBe("SUCCESS")
+      expect(events.join("")).toBe("hello from added")
+      const turns = (await entries()).slice(before).filter((entry) => entry.kind === "turn")
+      expect(turns.map((entry) => entry.who)).toEqual(["acct-test0001", "acct-test0002"])
+    } finally {
+      await runner.stopAll()
+      await gateway.close?.()
+    }
+  })
+
+  test("a utility call (title/compaction) also fails over past a stale quota cache", async () => {
+    await markEveryAccountExhausted()
+    const before = (await entries()).length
+    const { runner, gateway } = await makeRunner("acct-test0001")
+    try {
+      const utility = { ...request("ses_utility", []), kind: "title" as const }
+      const output = await runner.run(utility as never)
+      expect(output.result?.status).toBe("SUCCESS")
+      const turns = (await entries()).slice(before).filter((entry) => entry.kind === "turn")
+      expect(turns.map((entry) => entry.who)).toEqual(["acct-test0001", "acct-test0002"])
+    } finally {
+      await runner.stopAll()
+      await gateway.close?.()
+    }
+  })
+
+  test("a quota error without a reset time cools down for minutes, not an hour", async () => {
+    const core = await import("../src/accounts-core.mjs")
+    await core.markExhausted("acct-test0001", "gemini-4-neon-high", "RESOURCE_EXHAUSTED")
+    const cache = await core.readQuotaCache()
+    const until = cache.accounts["acct-test0001"].exhausted["model:gemini"]
+    expect(typeof until).toBe("number")
+    expect(until - Date.now()).toBeLessThanOrEqual(2 * 60_000 + 1_000)
+    expect(until - Date.now()).toBeGreaterThan(0)
   })
 
   test("the account selected in OpenCode is used, not the system sign-in", async () => {

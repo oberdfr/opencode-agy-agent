@@ -63,7 +63,7 @@ permissions, step boundaries, session continuity, titles, and cleanup.
    in its place. `nativePrompt: true` restores Antigravity's prompt (and its
    ambient skills).
 2. **Native tool definitions.** Claude sends tools as native definitions. In
-   agy 1.5.13 that is possible only without isolation. Measured with
+   agy 1.5.20 that is possible only without isolation. Measured with
    `agy acp --stdio` and a session MCP server:
    - default agent (no `--agent`): all tools declared natively as
      `mcp_<server>_<tool>`, `call_mcp_tool` absent; but Antigravity's own

@@ -257,6 +257,52 @@ describe("gateway HTTP bridge", () => {
     expect(gateway.hasPending("session-1")).toBe(false)
   }, 15_000)
 
+  test("queues a parallel call that arrives after the step closed its stream", async () => {
+    const gateway = new AgyToolGateway()
+    await gateway.start()
+    cleanups.push(async () => gateway.close())
+    const headers = { authorization: `Bearer ${gateway.token}`, "content-type": "application/json" }
+
+    const first: ToolCall[] = []
+    gateway.register("session-parallel", tools, {
+      emit: (call) => first.push(call),
+      park: () => {},
+    })
+    const firstResponse = fetch(`${gateway.url}/call`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ session: "session-parallel", name: "shell", arguments: { command: "ls" } }),
+    })
+    while (first.length === 0) await new Promise((resolve) => setTimeout(resolve, 5))
+    // OpenCode's step ends as soon as the first tool call is emitted.
+    gateway.finishStep("session-parallel", true)
+
+    // A second parallel call arrives while OpenCode runs the first tool.
+    const secondResponse = fetch(`${gateway.url}/call`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ session: "session-parallel", name: "skill", arguments: { name: "pdf" } }),
+    })
+    // It must not be rejected or lost while the stream is closed.
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    const resumed: ToolCall[] = []
+    gateway.register("session-parallel", tools, {
+      emit: (call) => resumed.push(call),
+      park: () => {},
+    })
+    expect(resumed).toHaveLength(1)
+    expect(resumed[0].name).toBe("skill")
+    gateway.resolve("session-parallel", toolPrompt(resumed[0].id, "late-ok"))
+    const late = (await (await secondResponse).json()) as { content: Array<{ text: string }> }
+    expect(late.content[0].text).toBe("late-ok")
+
+    // The first call is still usable after the park/resume round trip.
+    gateway.resolve("session-parallel", toolPrompt(first[0].id, "first-ok"))
+    const early = (await (await firstResponse).json()) as { content: Array<{ text: string }> }
+    expect(early.content[0].text).toBe("first-ok")
+  }, 15_000)
+
   test("stages trailing synthetic tool-result media and inline tool image-data into mediaRoot", async () => {
     const mediaDir = await mkdtemp(join(tmpdir(), "agy-gw-media-"))
     const previous = process.env.AGY_AGENT_MEDIA_DIR

@@ -242,8 +242,8 @@ export function geminiDir(): string {
   return configured && configured.trim() ? configured : join(homedir(), ".gemini")
 }
 
-export function agentsDir(): string {
-  return join(geminiDir(), "config", "agents")
+export function agentsDir(configDir?: string): string {
+  return join(configDir ?? join(geminiDir(), "config"), "agents")
 }
 
 function yamlString(value: string): string {
@@ -256,6 +256,8 @@ export interface AgentFile {
   body: string
   isolated: boolean
   tools: readonly string[]
+  /** Config directory the file lives in (undefined = the user's real config). */
+  configDir?: string
 }
 
 /**
@@ -269,6 +271,7 @@ export async function ensureAgentFile(input: {
   isolated: boolean
   unique?: boolean
   tools?: readonly string[]
+  configDir?: string
 }): Promise<AgentFile> {
   const allowedTools = input.tools ? [...input.tools] : []
   const toolLine = `tools: [${allowedTools.map(yamlString).join(", ")}]`
@@ -279,7 +282,7 @@ export async function ensureAgentFile(input: {
   const name = input.unique
     ? `${AGENT_PREFIX}util-${randomBytes(6).toString("hex")}`
     : agentName(input.sessionID, hashInput)
-  const dir = agentsDir()
+  const dir = agentsDir(input.configDir)
   const path = join(dir, `${name}.md`)
   const description = `OpenCode agy session ${name.slice(AGENT_PREFIX.length)}`
   const front = [
@@ -292,7 +295,7 @@ export async function ensureAgentFile(input: {
   ]
   if (input.isolated) front.push("excludeDefaultComponents: true")
   const file = [...front, "---", AGENT_MARKER, "", input.body, ""].join("\n")
-  const result = { name, path, body: input.body, isolated: input.isolated, tools: allowedTools }
+  const result = { name, path, body: input.body, isolated: input.isolated, tools: allowedTools, configDir: input.configDir }
   try {
     if ((await readFile(path, "utf8")) === file) return result
   } catch {
@@ -316,8 +319,9 @@ export async function removeAgentFile(path: string | undefined): Promise<void> {
 export async function cleanupAgentFiles(
   maxAgeMs = 24 * 60 * 60 * 1000,
   inUse: (path: string) => boolean = () => false,
+  configDir?: string,
 ): Promise<void> {
-  const dir = agentsDir()
+  const dir = agentsDir(configDir)
   let names: string[]
   try {
     names = await readdir(dir)
