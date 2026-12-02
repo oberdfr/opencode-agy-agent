@@ -1067,8 +1067,11 @@ export class AgyRunner {
             return output
           }
         }
+        // An account error is not the conversation's fault: rebuilding would
+        // only hit the same limit again.
         const shouldRebuild =
           (plan.speculative || classified.code === "agy.corrupt_conversation") &&
+          !switchableAccountError &&
           !emitted &&
           !continuation &&
           !retry?.fresh
