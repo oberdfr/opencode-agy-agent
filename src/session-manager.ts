@@ -50,8 +50,10 @@ import {
   buildHistory,
   decide,
   groups,
+  annotationText,
   replyHash,
   snapKey,
+  type Annotation,
   type Checkpoint,
   type Decision,
   type Group,
@@ -175,7 +177,13 @@ interface Retry {
   accountID: string
   tried: string[]
   /** Keep the conversation and send this text (account switch). */
-  switchTo?: { conversationID?: string; text: string; base: Checkpoint[]; snaps: Map<number, string> }
+  switchTo?: {
+    conversationID?: string
+    text: string
+    base: Checkpoint[]
+    snaps: Map<number, string>
+    notes?: Map<number, Annotation>
+  }
   /** Rebuild a fresh conversation from the whole prompt. */
   fresh?: boolean
 }
@@ -195,6 +203,27 @@ interface Plan {
   restore?: string
   /** A failure before any output falls back to a rebuild. */
   speculative: boolean
+  /** Annotations of agy's replies delivered with this request, by group index. */
+  notes?: Map<number, Annotation>
+  /** Recorded replies whose annotation is not delivered by this request. */
+  keep?: Set<number>
+}
+
+/** Put annotation notes before the first message this plan sends. */
+function preface(plan: Plan, notes: readonly string[], annotations: readonly Annotation[]): Plan {
+  if (notes.length === 0) return plan
+  const text = annotationText(notes)
+  const next: Plan = { ...plan, parts: plan.parts.map((part) => ({ ...part })), notes: new Map(annotations.map((item) => [item.index, item])) }
+  const first = next.parts.find((part) => part.through !== GENESIS)
+  if (first) first.text = `${text}\n\n${first.text}`
+  else next.text = next.text ? `${text}\n\n${next.text}` : text
+  return next
+}
+
+/** agy's reply in this step as the record keeps it. */
+function ownReply(text: string, calls: readonly ReplyToolCall[]): { hash: string; text: string } | undefined {
+  const hash = replyHash(text, calls)
+  return hash ? { hash, text } : undefined
 }
 
 const MAX_ACCOUNT_RETRIES = 8
@@ -211,6 +240,10 @@ export const MAX_HISTORY_PARTS = 8
  * is delivered as history parts first, which become branch points.
  */
 export const CONSOLIDATE_CHARS = 16_000
+/** A history part that only opens the conversation; its snapshot is the session's genesis. */
+const GENESIS = -2
+const GENESIS_TEXT =
+  "This conversation continues an OpenCode session. Its history follows in the next messages. Do not call tools. Reply with exactly: OK"
 
 /** Index of the first group that starts at or after prompt index `start`. */
 function startIndex(list: readonly Group[], start: number): number {
@@ -229,10 +262,12 @@ function toolResultIDs(prompt: LanguageModelV3Prompt, group: Group): string[] {
 }
 
 /** Where the prompt stopped matching the record (debug output). */
-function firstMismatch(list: readonly Group[], history: readonly Checkpoint[] | undefined) {
+function firstMismatch(prompt: LanguageModelV3Prompt, list: readonly Group[], history: readonly Checkpoint[] | undefined) {
   if (!history) return undefined
   for (let i = 0; i < history.length; i++) {
-    if (list[i]?.hash !== history[i].hash) return { index: i, role: list[i]?.role, recorded: history.length }
+    if (list[i]?.hash === history[i].hash) continue
+    const text = list[i] ? (renderGroups(prompt, [list[i]])[0] ?? "") : ""
+    return { index: i, role: list[i]?.role, recorded: history.length, tail: JSON.stringify(text.slice(-120)) }
   }
   return undefined
 }
@@ -550,32 +585,52 @@ export class AgyRunner {
     if (state && record && (decision.kind === "continue" || decision.kind === "catch-up")) {
       const live = entry?.process.alive === true && entry.process.conversationID === state.conversationID
       if (live || (await conversationExists(state.conversationID, convDir))) {
-        return this.delivery(request, decision.kind, list, startIndex(list, decision.start), {
+        const plan = await this.delivery(request, decision.kind, list, startIndex(list, decision.start), {
           conversationID: state.conversationID,
           base: [...(record.history ?? [])],
           // A model or effort switch resumes the same conversation natively;
           // an unexpected failure before output falls back to a rebuild.
           speculative: state.model !== request.model,
         })
+        const notes = decision.notes ?? []
+        return preface(
+          plan,
+          notes.map((note) => note.note),
+          notes,
+        )
       }
       debug("conversation missing", { sessionID, conversationID: state.conversationID })
     }
     if (state && record && decision.kind === "changed") {
       const point = branchPoint(request.prompt, record)
       if (point && (await this.snapshots.has(sessionID, state.conversationID, point.snap))) {
-        return this.delivery(request, "changed", list, startIndex(list, point.start), {
+        const plan = await this.delivery(request, "changed", list, startIndex(list, point.start), {
           conversationID: state.conversationID,
           base: point.history,
           restore: point.snap,
           speculative: true,
         })
+        return preface(plan, point.notes, point.annotations)
       }
     }
-    return this.delivery(request, decision.kind === "changed" ? "rebuild" : "fresh", list, 0, {
-      conversationID: undefined,
-      base: [],
-      speculative: false,
-    })
+    // Nothing to branch from: the whole prompt goes to an empty conversation.
+    // A session that already had one restarts from its genesis snapshot, so
+    // the conversation id and its prompt cache stay (a context plugin that
+    // rewrites every turn would otherwise cost a cold conversation per turn).
+    const kind = decision.kind === "changed" ? "rebuild" : "fresh"
+    const sameDirectory = state !== undefined && state.directory === request.directory
+    const genesis = sameDirectory && !forceFresh ? state?.genesis : undefined
+    if (genesis && (await this.snapshots.has(sessionID, genesis.conversationID, genesis.snap))) {
+      return this.delivery(request, kind, list, 0, {
+        conversationID: genesis.conversationID,
+        base: [],
+        restore: genesis.snap,
+        speculative: true,
+      })
+    }
+    const plan = await this.delivery(request, kind, list, 0, { conversationID: undefined, base: [], speculative: false })
+    if (sameDirectory) plan.parts.unshift({ text: GENESIS_TEXT, through: GENESIS })
+    return plan
   }
 
   /** The turns that deliver the prompt from group `from` on (Claude Agent's `CatchUp.content`). */
@@ -672,6 +727,8 @@ export class AgyRunner {
             parts: [],
             text: "",
             speculative: false,
+            // A running turn cannot take a note: the next request delivers it.
+            keep: new Set((decision.kind === "continue" || decision.kind === "catch-up" ? (decision.notes ?? []) : []).map((note) => note.index)),
           }
         } else {
           // A cancelled tool (a rejected permission included) or no result:
@@ -701,6 +758,7 @@ export class AgyRunner {
           parts: [],
           text: retry.switchTo.text,
           speculative: false,
+          notes: retry.switchTo.notes,
         }
       } else {
         plan = await this.plan(request, state, accountID, entry, retry?.fresh === true)
@@ -726,7 +784,7 @@ export class AgyRunner {
     debug("sync", {
       sessionID,
       kind: plan.kind,
-      mismatch: process.env.AGY_AGENT_DEBUG ? firstMismatch(list, state?.history) : undefined,
+      mismatch: process.env.AGY_AGENT_DEBUG ? firstMismatch(request.prompt, list, state?.history) : undefined,
       conversationID: plan.conversationID,
       restore: plan.restore,
       base: plan.base.length,
@@ -847,6 +905,7 @@ export class AgyRunner {
         park: () => current.process.park(),
       })
 
+    let genesis = state?.genesis
     const saveState = async (conversation: string, history: Checkpoint[], extra: Partial<ConversationState> = {}) => {
       await this.store.set(sessionID, {
         conversationID: conversation,
@@ -855,6 +914,7 @@ export class AgyRunner {
         history,
         lastUsage: extra.lastUsage ?? state?.lastUsage,
         interrupted: extra.interrupted ?? false,
+        ...(genesis && genesis.conversationID === conversation ? { genesis } : {}),
         updatedAt: Date.now(),
       })
     }
@@ -877,6 +937,11 @@ export class AgyRunner {
           }
           const conversation = entry.process.conversationID
           debug("history part", { sessionID, conversation, through: part.through, chars: part.text.length, usage: result.usage })
+          if (conversation && part.through === GENESIS) {
+            const snap = snapKey(conversation, [])
+            if (await this.snapshots.capture(sessionID, conversation, snap, convDir)) genesis = { conversationID: conversation, snap }
+            continue
+          }
           if (!conversation || part.through < 0) continue
           const prefix = list.slice(0, part.through + 1).map((group) => ({ hash: group.hash }))
           const snap = snapKey(conversation, prefix)
@@ -885,6 +950,7 @@ export class AgyRunner {
             prompt: request.prompt.slice(0, list[part.through].end) as LanguageModelV3Prompt,
             previous: plan.base,
             snaps,
+            notes: plan.notes,
           })
           await saveState(conversation, partial)
           plan.base = partial
@@ -914,7 +980,7 @@ export class AgyRunner {
         if (conversation) {
           await saveState(
             conversation,
-            buildHistory({ prompt: request.prompt, previous: plan.base, reply: replyHash(reply, calls), snaps }),
+            buildHistory({ prompt: request.prompt, previous: plan.base, reply: ownReply(reply, calls), snaps, notes: plan.notes, keep: plan.keep }),
             { lastUsage: entry.process.stepUsage ?? state?.lastUsage },
           )
         }
@@ -985,6 +1051,7 @@ export class AgyRunner {
                       text: conversation ? switchNote(nothingYet ? original : undefined) : original,
                       base: plan.base,
                       snaps,
+                      notes: plan.notes,
                     },
                   },
             )
@@ -1017,7 +1084,7 @@ export class AgyRunner {
           if (status === "SUCCESS") {
             if (!reply && result.response) reply = result.response
             else if (result.response && result.response.startsWith(reply)) reply = result.response
-            const history = buildHistory({ prompt: request.prompt, previous: plan.base, reply: replyHash(reply, calls), snaps })
+            const history = buildHistory({ prompt: request.prompt, previous: plan.base, reply: ownReply(reply, calls), snaps, notes: plan.notes, keep: plan.keep })
             // agy is idle at a group boundary: this is a branch point.
             const snap = snapKey(conversation, history)
             if (history.length > 0 && (await this.snapshots.capture(sessionID, conversation, snap, convDir))) {
@@ -1025,7 +1092,12 @@ export class AgyRunner {
             }
             await saveState(conversation, history, { lastUsage: result.usage ?? state?.lastUsage })
             await this.snapshots
-              .retain(sessionID, conversation, history.flatMap((item) => (item.snap ? [item.snap] : [])))
+              .retain(
+                sessionID,
+                conversation,
+                history.flatMap((item) => (item.snap ? [item.snap] : [])),
+                genesis && genesis.conversationID === conversation ? [genesis.snap] : [],
+              )
               .catch(() => {})
             // A rebuild replaced the session's previous agy conversation;
             // nothing can resume it any more.
@@ -1034,7 +1106,7 @@ export class AgyRunner {
             }
           } else {
             // agy owns the partial reply; the record ends at what it received.
-            await saveState(conversation, buildHistory({ prompt: request.prompt, previous: plan.base, snaps }), {
+            await saveState(conversation, buildHistory({ prompt: request.prompt, previous: plan.base, snaps, notes: plan.notes, keep: plan.keep }), {
               lastUsage: result.usage ?? state?.lastUsage,
               interrupted: true,
             })
@@ -1062,7 +1134,7 @@ export class AgyRunner {
       const conversation = entry?.process.conversationID ?? plan.conversationID
       if (isAbortError(error) && conversation) {
         // Claude Agent's interrupted record: what agy received, no reply.
-        await saveState(conversation, buildHistory({ prompt: request.prompt, previous: plan.base, snaps }), {
+        await saveState(conversation, buildHistory({ prompt: request.prompt, previous: plan.base, snaps, notes: plan.notes, keep: plan.keep }), {
           interrupted: true,
         })
       } else if (!state?.conversationID) {
@@ -1132,7 +1204,7 @@ export class AgyRunner {
       clearTimeout(entry.idle)
       entry.idle = undefined
     }
-    const history = () => buildHistory({ prompt: request.prompt, previous: plan.base })
+    const history = () => buildHistory({ prompt: request.prompt, previous: plan.base, notes: plan.notes })
     try {
       const result = await entry.process.turn(text, {
         signal: request.signal,

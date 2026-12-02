@@ -368,15 +368,16 @@ describe("multiple accounts", () => {
       expect((await runner.run(turn(plain))).result?.status).toBe("SUCCESS")
       expect(await sent(before)).toEqual(["fourth question"])
 
-      // 4. A context plugin appended a message-id marker to agy's reply: the
-      //    history changed, so agy receives the annotated reply (as Claude
-      //    Agent would after its fork), never silently keeps its own copy.
+      // 4. A context plugin appended a message-id marker to agy's reply: agy
+      //    keeps its conversation and is told the added text.
       before = (await entries()).length
       const marked = [...plain, assistant("hello from added\n\n@7@"), user("fifth question")]
       expect((await runner.run(turn(marked))).result?.status).toBe("SUCCESS")
-      const [rebuilt] = await sent(before)
-      expect(rebuilt).toContain("hello from added\n\n@7@")
-      expect(rebuilt.trimEnd().endsWith("fifth question")).toBe(true)
+      const texts = await sent(before)
+      expect(texts).toHaveLength(1)
+      expect(texts[0]).toContain("<opencode-annotations>")
+      expect(texts[0]).toContain("@7@")
+      expect(texts[0].trimEnd().endsWith("fifth question")).toBe(true)
     } finally {
       await runner.stopAll()
       await gateway.close?.()

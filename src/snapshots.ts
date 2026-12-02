@@ -193,8 +193,8 @@ export class ConversationSnapshots {
    * can only start from those), at most the newest `maxPerSession` of them in
    * record order. Everything else of this session is removed.
    */
-  async retain(sessionID: string, conversationID: string, keys: readonly string[]): Promise<void> {
-    const keep = new Set(keys.slice(-this.maxPerSession))
+  async retain(sessionID: string, conversationID: string, keys: readonly string[], pinned: readonly string[] = []): Promise<void> {
+    const keep = new Set([...pinned, ...keys.slice(-this.maxPerSession)])
     const root = this.sessionDir(sessionID)
     let convs: string[]
     try {

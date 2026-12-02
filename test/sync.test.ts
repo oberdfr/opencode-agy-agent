@@ -99,6 +99,42 @@ describe("decide (Claude Agent's sync/decide)", () => {
     expect(branchPoint(prompt(user("u1")), { history })).toBeUndefined()
   })
 
+  test("text a plugin added to agy's own reply is an annotation; any other change is not", async () => {
+    const { annotation } = await import("../src/sync.ts")
+    const own = { hash: replyHash("Done.", [{ id: "c1", name: "read", input: "{}" }])!, text: "Done." }
+    const check = (message: Message) => annotation(prompt(message), groups(prompt(message))[0], own, 4)
+    expect(check(call("c1", "read", {}, "Done.\n@3@"))?.note).toContain(JSON.stringify("\n@3@"))
+    expect(check(call("c1", "read", {}, "[note] Done."))?.note).toContain("starts with")
+    expect(check(call("c1", "read", {}, "Done, edited."))).toBeUndefined()
+    expect(check(call("c1", "read", { other: 1 }, "Done.\n@3@"))).toBeUndefined()
+    // Only agy's own replies (with recorded text) can be annotated.
+    expect(annotation(prompt(assistant("x @1@")), groups(prompt(assistant("x @1@")))[0], { hash: "h" }, 0)).toBeUndefined()
+  })
+
+  test("decide continues with a note when only agy's reply was annotated", () => {
+    const history = buildHistory({ prompt: prompt(user("u1")), reply: { hash: replyHash("r1", [])!, text: "r1" } })
+    const decision = decide(prompt(user("u1"), assistant("r1\n@2@"), user("u2")), { history })
+    expect(decision).toMatchObject({ kind: "continue", start: 3, matched: 2 })
+    expect(decision.kind === "continue" && decision.notes?.[0].index).toBe(1)
+  })
+
+  test("a snapshot taken before an annotation remembers it as missing", () => {
+    const first = buildHistory({
+      prompt: prompt(user("u1")),
+      reply: { hash: replyHash("r1", [])!, text: "r1" },
+    })
+    first[1] = { ...first[1], snap: "s1" }
+    const next = prompt(user("u1"), assistant("r1 @2@"), user("u2"))
+    const decision = decide(next, { history: first })
+    const notes = new Map(decision.kind === "continue" ? decision.notes!.map((note) => [note.index, note]) : [])
+    const after = buildHistory({ prompt: next, previous: first, notes })
+    expect(after[1]).toMatchObject({ snap: "s1", text: "r1 @2@" })
+    expect(after[1].missing?.[0]).toContain("@2@")
+    const point = branchPoint(prompt(user("u1"), assistant("r1 @2@"), user("u2 edited")), { history: after })
+    expect(point).toMatchObject({ snap: "s1", start: 3 })
+    expect(point?.notes[0]).toContain("@2@")
+  })
+
   test("buildHistory keeps a snapshot only while every group up to it is unchanged", () => {
     const first = buildHistory({ prompt: prompt(user("u1"), assistant("r1"), user("u2")), snaps: new Map([[1, "s1"], [2, "s2"]]) })
     expect(first.map((item) => item.snap)).toEqual([undefined, "s1", "s2"])
@@ -298,26 +334,27 @@ describe("AgyRunner continuity", () => {
     expect(t3.conversation).toBe(cid)
     expect((await conversation(cid)).map((turn) => turn.user)).toEqual(["U1", "U2", caught])
 
-    // 4. A context plugin annotates agy's last reply: the history changed. agy
-    //    branches from the snapshot before that turn and gets the annotated
-    //    reply, not its own unannotated copy.
+    // 4. A context plugin annotates agy's last reply (a message-id marker).
+    //    Only text was added to agy's own reply, so agy keeps its
+    //    conversation and process and is told the added text.
     history = [...history, assistant(`${t3.reply}\n@9@`), user("U5")]
     const t4 = await run("ses_a", history)
     expect(t4.turns).toHaveLength(1)
-    expect(t4.turns[0].pid).not.toBe(t3.turns[0].pid)
-    expect(t4.turns[0].requested).toBe(cid)
-    const native = await conversation(cid)
-    expect(native.map((turn) => turn.user).slice(0, 2)).toEqual(["U1", "U2"])
-    expect(native).toHaveLength(3)
-    expect(native[2].user).toContain(`${t3.reply}\n@9@`)
-    expect(native[2].user).toContain("FILE-CONTENT-42")
-    expect(native[2].user.trimEnd().endsWith("U5")).toBe(true)
+    expect(t4.turns[0].pid).toBe(t3.turns[0].pid)
+    expect(t4.turns[0].text).toContain("<opencode-annotations>")
+    expect(t4.turns[0].text).toContain(JSON.stringify("\n@9@"))
+    expect(t4.turns[0].text.trimEnd().endsWith("U5")).toBe(true)
+    expect(t4.turns[0].text).not.toContain("FILE-CONTENT-42")
+    expect(await conversation(cid)).toHaveLength(4)
 
-    // 5. Edit the last user message: branch from the snapshot after turn 4's predecessor.
+    // 5. Edit the last user message: branch from the snapshot after turn 3.
+    //    That snapshot predates the annotation, so it is sent again.
     const edited = [...history.slice(0, -1), user("U5 edited")]
     const t5 = await run("ses_a", edited)
     expect(t5.turns).toHaveLength(1)
     expect(t5.turns[0].text).toContain("U5 edited")
+    expect(t5.turns[0].text).toContain(JSON.stringify("\n@9@"))
+    expect(await conversation(cid)).toHaveLength(4)
     expect((await conversation(cid)).map((turn) => turn.user).at(-1)).toContain("U5 edited")
     expect((await conversation(cid)).some((turn) => turn.user.trimEnd().endsWith("\nU5"))).toBe(false)
 
@@ -333,12 +370,24 @@ describe("AgyRunner continuity", () => {
     expect(JSON.stringify(afterPrune)).toContain("[Output removed to save context]")
     expect(afterPrune.map((turn) => turn.user).slice(0, 2)).toEqual(["U1", "U2"])
 
-    // 7. Compaction replaced the history with a summary: a fresh conversation,
-    //    and the old one is removed.
-    const t7 = await run("ses_a", [user("<summary>everything so far</summary>"), user("U7")])
+    // 7. Compaction replaced the history with a summary: an empty
+    //    conversation opened by a genesis part, then the whole prompt; the
+    //    old conversation is removed.
+    const compacted = [user("<summary>everything so far</summary>"), user("U7")]
+    const t7 = await run("ses_a", compacted)
     expect(t7.conversation).not.toBe(cid)
-    expect(t7.turns).toHaveLength(1)
+    expect(t7.turns.map((turn) => turn.text.includes("Reply with exactly: OK"))).toEqual([true, false])
     expect(await readdir(convDir)).not.toContain(`${cid}.db`)
+
+    // 8. The next rewrite with no branch point restarts from the genesis
+    //    snapshot: same conversation id (prompt cache kept), no genesis turn.
+    const t8 = await run("ses_a", [user("<summary>shorter</summary>"), user("U8")])
+    expect(t8.conversation).toBe(t7.conversation)
+    expect(t8.turns).toHaveLength(1)
+    expect(t8.turns[0].requested).toBe(t7.conversation)
+    const reopened = await conversation(t8.conversation)
+    expect(reopened.map((turn) => turn.reply)).toEqual(["OK", "R2"])
+    expect(reopened[1].user).toContain("U8")
   })
 
   test("a long catch-up is delivered in history parts that become branch points", async () => {
@@ -360,15 +409,22 @@ describe("AgyRunner continuity", () => {
     expect(t2.turns[1].text.trim()).toBe("B3")
     expect(t2.reply).toBe("R3")
 
-    // The reply gets annotated; the branch starts after the delivered part,
-    // so the big file is not sent again.
+    // The reply gets annotated: a note, the big file is not sent again.
     const t3 = await run("ses_b", [...foreign, assistant(`${t2.reply} @12@`), user("B4")])
     expect(t3.turns).toHaveLength(1)
     expect(t3.turns[0].text).not.toContain(big)
     expect(t3.turns[0].text).toContain("@12@")
-    const native = await conversation(t3.conversation)
-    expect(native).toHaveLength(3)
+    expect(await conversation(t3.conversation)).toHaveLength(4)
+
+    // The user edits B3: branch from the history part's snapshot (it ends
+    // right before B3), so the big file is not sent again.
+    const t4 = await run("ses_b", [...foreign.slice(0, -1), user("B3 edited")])
+    expect(t4.turns).toHaveLength(1)
+    expect(t4.turns[0].text).not.toContain(big)
+    expect(t4.turns[0].text.trim()).toBe("B3 edited")
+    const native = await conversation(t4.conversation)
     expect(native[1].reply).toBe("OK")
+    expect(native).toHaveLength(3)
   })
 
   test("a model switch resumes the same conversation natively", async () => {

@@ -17,6 +17,8 @@ export interface ConversationState {
   users?: string[]
   /** Cumulative usage reported by the last result. */
   lastUsage?: AgyUsage
+  /** Snapshot of the conversation right after it was opened, before any history. */
+  genesis?: { conversationID: string; snap: string }
   /** agy ran its own tools (no bridge): the replies after the record are its own. */
   ownsReply?: boolean
   /** The last turn was cancelled; agy owns its partial reply. */

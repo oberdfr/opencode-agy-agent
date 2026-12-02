@@ -41,6 +41,10 @@ export interface Checkpoint {
    * and including this one. Only set at boundaries where agy was idle.
    */
   readonly snap?: string
+  /** Text of agy's own reply (its groups only), to recognize text a plugin added to it later. */
+  readonly text?: string
+  /** Annotations delivered after `snap` was taken: a restore must send them again. */
+  readonly missing?: readonly string[]
 }
 
 export interface SyncRecord {
@@ -226,19 +230,92 @@ export function replyHash(text: string, calls: readonly ReplyToolCall[]): string
   return group?.hash
 }
 
+/**
+ * Text a plugin added to one of agy's own replies after agy wrote it (a
+ * message-id marker, a nudge): the reply is otherwise unchanged, so agy keeps
+ * its conversation and is told the added text instead of replaying history.
+ */
+export interface Annotation {
+  readonly index: number
+  readonly note: string
+  /** The reply's text as the prompt has it now. */
+  readonly text: string
+}
+
+function tail(text: string, length = 80): string {
+  const flat = text.replace(/\s+/g, " ").trim()
+  return flat.length > length ? `…${flat.slice(-length)}` : flat
+}
+
+/** Whether prompt group `group` is recorded reply `checkpoint` with only text added. */
+export function annotation(
+  prompt: LanguageModelV3Prompt,
+  group: Group,
+  checkpoint: Checkpoint,
+  index: number,
+): Annotation | undefined {
+  if (checkpoint.text === undefined || group.role !== "assistant" || group.end - group.start !== 1) return undefined
+  const message = (prompt as unknown as LooseMessage[])[group.start]
+  const parts = contentParts(message)
+  if (parts.some((part) => part.type !== "text" && part.type !== "tool-call" && part.type !== "reasoning")) return undefined
+  const text = parts
+    .filter((part) => part.type === "text")
+    .map((part) => (typeof part.text === "string" ? part.text : ""))
+    .join("")
+  const calls = parts
+    .filter((part) => part.type === "tool-call")
+    .map((part) => ({
+      id: String(part.toolCallId ?? ""),
+      name: String(part.toolName ?? ""),
+      input: typeof part.input === "string" ? part.input : JSON.stringify(part.input ?? {}),
+    }))
+  // The same tool calls, and the recorded text: only text was added.
+  if (replyHash(checkpoint.text, calls) !== checkpoint.hash) return undefined
+  if (replyHash(text, calls) !== group.hash) return undefined
+  const old = checkpoint.text
+  let added: string
+  let where: "end" | "start"
+  if (text.startsWith(old)) {
+    added = text.slice(old.length)
+    where = "end"
+  } else if (text.endsWith(old)) {
+    added = text.slice(0, text.length - old.length)
+    where = "start"
+  } else {
+    return undefined
+  }
+  const which = old.trim() ? `Your earlier reply ending "${tail(old)}"` : "One of your earlier replies"
+  return {
+    index,
+    text,
+    note: `${which} now ${where === "end" ? "ends" : "starts"} with this text, which OpenCode added to it: ${JSON.stringify(added)}`,
+  }
+}
+
 export type Decision =
   | { readonly kind: "fresh"; readonly start: 0 }
   | { readonly kind: "changed"; readonly start: 0; readonly matched: number }
-  | { readonly kind: "continue" | "catch-up"; readonly start: number; readonly matched: number }
+  | {
+      readonly kind: "continue" | "catch-up"
+      readonly start: number
+      readonly matched: number
+      /** Annotations of recorded replies to deliver with this request. */
+      readonly notes?: readonly Annotation[]
+    }
 
-/** Claude Agent's `SyncDecision.decide`, on agy's record. */
+/** Claude Agent's `SyncDecision.decide`, on agy's record, plus annotations of agy's own replies. */
 export function decide(prompt: LanguageModelV3Prompt, record?: SyncRecord): Decision {
   const saved = record?.history ?? []
   const list = groups(prompt, record?.interrupted ? saved : undefined)
   if (saved.length === 0) return { kind: "fresh", start: 0 }
   let matched = 0
+  const notes: Annotation[] = []
   while (matched < saved.length && matched < list.length) {
-    if (saved[matched].hash !== list[matched].hash) break
+    if (saved[matched].hash !== list[matched].hash) {
+      const note = annotation(prompt, list[matched], saved[matched], matched)
+      if (!note) break
+      notes.push(note)
+    }
     matched++
   }
   if (matched === 0) return { kind: "fresh", start: 0 }
@@ -253,7 +330,8 @@ export function decide(prompt: LanguageModelV3Prompt, record?: SyncRecord): Deci
   const start = list[matched]?.start ?? prompt.length
   if (record?.interrupted && start === prompt.length) return { kind: "changed", start: 0, matched }
   const missed = list.slice(matched)
-  return { kind: missed.some((group) => group.role !== "user") ? "catch-up" : "continue", start, matched }
+  const kind = missed.some((group) => group.role !== "user") ? "catch-up" : "continue"
+  return notes.length > 0 ? { kind, start, matched, notes } : { kind, start, matched }
 }
 
 /**
@@ -264,17 +342,23 @@ export function decide(prompt: LanguageModelV3Prompt, record?: SyncRecord): Deci
 export function branchPoint(
   prompt: LanguageModelV3Prompt,
   record?: SyncRecord,
-): { snap: string; start: number; history: Checkpoint[] } | undefined {
+): { snap: string; start: number; history: Checkpoint[]; notes: string[]; annotations: Annotation[] } | undefined {
   const list = groups(prompt)
   const history = record?.history ?? []
   const messages = prompt as unknown as LooseMessage[]
   const pending = new Set<string>()
-  let found: { snap: string; start: number; history: Checkpoint[] } | undefined
+  const annotations: Annotation[] = []
+  let found: { snap: string; start: number; history: Checkpoint[]; notes: string[]; annotations: Annotation[] } | undefined
   for (let i = 0; i < list.length; i++) {
     const group = list[i]
     if (i === list.length - 1 && group.role === "user") break
     const checkpoint = history[i]
-    if (!checkpoint || checkpoint.hash !== group.hash) break
+    if (!checkpoint) break
+    if (checkpoint.hash !== group.hash) {
+      const note = annotation(prompt, group, checkpoint, i)
+      if (!note) break
+      annotations.push(note)
+    }
     for (const message of messages.slice(group.start, group.end)) {
       for (const part of contentParts(message)) {
         const id = typeof part.toolCallId === "string" ? part.toolCallId : undefined
@@ -284,7 +368,15 @@ export function branchPoint(
       }
     }
     if (checkpoint.snap && pending.size === 0) {
-      found = { snap: checkpoint.snap, start: group.end, history: history.slice(0, i + 1).map((item) => ({ ...item })) }
+      found = {
+        snap: checkpoint.snap,
+        start: group.end,
+        history: history.slice(0, i + 1).map((item) => ({ ...item })),
+        // What the snapshot lacks: annotations delivered after it was taken,
+        // and those of its groups that this prompt adds.
+        notes: [...(checkpoint.missing ?? []), ...annotations.map((item) => item.note)],
+        annotations: [...annotations],
+      }
     }
   }
   return found
@@ -292,28 +384,56 @@ export function branchPoint(
 
 /**
  * The record after a step: the prompt's groups, then agy's reply. A recorded
- * snapshot is kept only while every group up to it is unchanged.
+ * snapshot is kept only while every group up to it is unchanged or only
+ * annotated; a kept snapshot remembers the annotations it lacks.
  */
 export function buildHistory(input: {
   prompt: LanguageModelV3Prompt
   previous?: readonly Checkpoint[]
-  /** Hash of agy's reply in this step, when it produced one. */
-  reply?: string
-  /** Snapshots taken during this request (catch-up chunks), by group index. */
+  /** Hash and text of agy's reply in this step, when it produced one. */
+  reply?: { hash: string; text: string }
+  /** Snapshots taken during this request (history parts), by group index. */
   snaps?: ReadonlyMap<number, string>
+  /** Annotations delivered with this request, by group index. */
+  notes?: ReadonlyMap<number, Annotation>
+  /** Indices whose annotation was not delivered: keep the recorded checkpoint. */
+  keep?: ReadonlySet<number>
 }): Checkpoint[] {
   const list = groups(input.prompt)
   const history: Checkpoint[] = []
+  const delivered = [...(input.notes?.values() ?? [])]
   let consistent = true
   for (let i = 0; i < list.length; i++) {
     const group = list[i]
     const previous = input.previous?.[i]
-    if (!previous || previous.hash !== group.hash) consistent = false
-    const snap = input.snaps?.get(i) ?? (consistent ? previous?.snap : undefined)
-    history.push(snap ? { hash: group.hash, snap } : { hash: group.hash })
+    if (previous && input.keep?.has(i)) {
+      history.push(previous)
+      continue
+    }
+    const annotated = input.notes?.get(i)
+    if (!previous || (previous.hash !== group.hash && !annotated)) consistent = false
+    const fresh = input.snaps?.get(i)
+    const snap = fresh ?? (consistent ? previous?.snap : undefined)
+    const text = annotated?.text ?? (consistent && previous?.hash === group.hash ? previous?.text : undefined)
+    // A snapshot taken before this request lacks the annotations delivered now
+    // for its own and earlier groups.
+    const lacking = snap && !fresh ? delivered.filter((note) => note.index <= i).map((note) => note.note) : []
+    const missing = [...(snap && !fresh ? (previous?.missing ?? []) : []), ...lacking]
+    history.push({
+      hash: group.hash,
+      ...(snap ? { snap } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(missing.length > 0 ? { missing } : {}),
+    })
   }
-  if (input.reply) history.push({ hash: input.reply })
+  if (input.reply) history.push({ hash: input.reply.hash, text: input.reply.text })
   return history
+}
+
+/** The text that tells agy about annotations, before the rest of a request. */
+export function annotationText(notes: readonly string[]): string {
+  if (notes.length === 0) return ""
+  return ["<opencode-annotations>", ...notes.map((note) => `- ${note}`), "</opencode-annotations>"].join("\n")
 }
 
 /** Key of the snapshot for a history prefix: identical prefixes share it. */
@@ -324,18 +444,4 @@ export function snapKey(conversationID: string, history: readonly Checkpoint[]):
     .update(history.map((item) => item.hash).join(","))
     .digest("hex")
     .slice(0, 32)
-}
-
-/** Groups from `start` on: those up to the last non-user group are history agy has not seen. */
-export function missedGroups(prompt: LanguageModelV3Prompt, start: number): { history: Group[]; users: Group[] } {
-  const list = groups(prompt.slice(start) as LanguageModelV3Prompt).map((group) => ({
-    ...group,
-    start: group.start + start,
-    end: group.end + start,
-  }))
-  let last = -1
-  list.forEach((group, index) => {
-    if (group.role !== "user") last = index
-  })
-  return { history: list.slice(0, last + 1), users: list.slice(last + 1) }
 }
