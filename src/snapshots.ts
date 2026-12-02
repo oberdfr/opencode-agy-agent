@@ -1,26 +1,23 @@
 /**
- * Opaque per-turn conversation snapshots for Antigravity CLI.
+ * Opaque conversation snapshots for Antigravity CLI: the agy counterpart of
+ * the transcript message ids Claude Agent forks from.
  *
  * `agy` stores each conversation under `~/.gemini/antigravity-cli/conversations/`
- * as `<conversationID>.*` files (SQLite `.db` + optional `-wal`/`-shm` on agy 1.5,
- * or `.pb` on older builds). It has no headless `/rewind` or `/fork` command.
- *
- * By taking an opaque file copy of `<conversationID>.*` after each completed
- * turn (indexed by the hash of the user-message prefix so far), we can rewind
- * an OpenCode session on undo, edit, regenerate, or post-abort retry without
- * parsing or modifying `agy`'s internal format:
- *   1. Stop the warm `agy` process so SQLite releases the conversation files.
- *   2. Replace `<conversationID>.*` with the saved snapshot for the longest
- *      strict user-message prefix.
- *   3. Resume `agy --conversation <conversationID>` with only the new/edited
- *      message — keeping the exact prior history AND prompt cache warm.
+ * as `<conversationID>.*` files. It has no headless `/rewind` or `/fork`. When
+ * agy is idle at a group boundary of the continuity record (a turn ended, or a
+ * history part was delivered), the plugin copies `<conversationID>.*` under a
+ * key derived from the record's fingerprints up to that boundary (`sync.ts`).
+ * To branch, it stops the agy process, puts the snapshot back and resumes
+ * `agy --conversation <id>` with only what comes after the boundary, keeping
+ * the prior history and its prompt cache.
  *
  * Portability: no SQLite or protobuf internals are ever read or written. If a
  * future `agy` release changes its storage layout, `capture()` quietly skips
- * and `restorePrefix()` returns undefined, falling back to `prepareCheckpoint()`.
+ * and `restore()` returns false; the record then has no branch points and a
+ * changed history is rebuilt from the prompt.
  */
 
-import { createHash, randomBytes } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import { constants } from "node:fs"
 import { copyFile, mkdir, readdir, rename, rm, stat } from "node:fs/promises"
 import { join } from "node:path"
@@ -37,10 +34,6 @@ function safeSegment(value: string): string | undefined {
 
 function safeSessionDir(sessionID: string): string {
   return sessionID.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96) || "session"
-}
-
-export function prefixHash(users: readonly string[]): string {
-  return createHash("sha256").update(JSON.stringify(users)).digest("hex").slice(0, 24)
 }
 
 export function conversationsDir(accountID?: string): string {
@@ -94,8 +87,16 @@ async function copyOpaque(src: string, dst: string): Promise<void> {
   }
 }
 
-export interface SnapshotRestore {
-  prefixLength: number
+/** Whether agy still has files for a conversation (it may have been cleaned). */
+export async function conversationExists(conversationID: string, convDir: string): Promise<boolean> {
+  const safeCid = safeSegment(conversationID)
+  if (!safeCid) return false
+  try {
+    const entries = await readdir(convDir, { withFileTypes: true })
+    return entries.some((entry) => entry.isFile() && matchesConversation(entry.name, safeCid) && shouldCaptureFile(entry.name))
+  } catch {
+    return false
+  }
 }
 
 export class ConversationSnapshots {
@@ -109,50 +110,78 @@ export class ConversationSnapshots {
     return join(this.root, safeSessionDir(sessionID))
   }
 
-  private snapshotDir(sessionID: string, conversationID: string, hash: string): string | undefined {
+  private snapshotDir(sessionID: string, conversationID: string, key: string): string | undefined {
     const safeCid = safeSegment(conversationID)
-    if (!safeCid) return undefined
-    return join(this.sessionDir(sessionID), safeCid, hash)
+    const safeKey = safeSegment(key)
+    if (!safeCid || !safeKey) return undefined
+    return join(this.sessionDir(sessionID), safeCid, safeKey)
   }
 
   /**
-   * Save an opaque copy of `<conversationID>.*` for this exact user-message
-   * prefix. Never throws; returns true when at least one file was saved.
+   * Save an opaque copy of `<conversationID>.*` under `key` (a checkpoint of
+   * the continuity record). Never throws; returns true when files were saved.
    */
-  async capture(
-    sessionID: string,
-    conversationID: string,
-    users: readonly string[],
-    convDir: string,
-  ): Promise<boolean> {
-    if (users.length === 0) return false
+  async capture(sessionID: string, conversationID: string, key: string, convDir: string): Promise<boolean> {
     const safeCid = safeSegment(conversationID)
-    if (!safeCid) return false
-    const target = this.snapshotDir(sessionID, safeCid, prefixHash(users))
-    if (!target) return false
-
+    const target = this.snapshotDir(sessionID, conversationID, key)
+    if (!safeCid || !target) return false
     try {
       const entries = await readdir(convDir, { withFileTypes: true })
       const files = entries
         .filter((entry) => entry.isFile() && matchesConversation(entry.name, safeCid) && shouldCaptureFile(entry.name))
         .map((entry) => entry.name)
       if (files.length === 0) return false
-
-      const parent = join(this.sessionDir(sessionID), safeCid)
-      await mkdir(parent, { recursive: true })
+      await mkdir(join(this.sessionDir(sessionID), safeCid), { recursive: true })
       const staging = `${target}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`
       await mkdir(staging, { recursive: true })
       try {
-        for (const name of files) {
-          await copyOpaque(join(convDir, name), join(staging, name))
-        }
+        for (const name of files) await copyOpaque(join(convDir, name), join(staging, name))
         await rm(target, { recursive: true, force: true })
         await rename(staging, target)
       } catch (error) {
         await rm(staging, { recursive: true, force: true }).catch(() => {})
         throw error
       }
-      await this.enforceCap(sessionID).catch(() => {})
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** Whether a snapshot exists for `key`. */
+  async has(sessionID: string, conversationID: string, key: string): Promise<boolean> {
+    const dir = this.snapshotDir(sessionID, conversationID, key)
+    if (!dir) return false
+    try {
+      return (await readdir(dir)).length > 0
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Replace agy's `<conversationID>.*` with the snapshot saved under `key`.
+   * The caller must stop the agy process using the conversation first.
+   */
+  async restore(sessionID: string, conversationID: string, key: string, convDir: string): Promise<boolean> {
+    const safeCid = safeSegment(conversationID)
+    const dir = this.snapshotDir(sessionID, conversationID, key)
+    if (!safeCid || !dir) return false
+    let files: string[]
+    try {
+      files = (await readdir(dir, { withFileTypes: true }))
+        .filter((entry) => entry.isFile() && matchesConversation(entry.name, safeCid))
+        .map((entry) => entry.name)
+    } catch {
+      return false
+    }
+    if (files.length === 0) return false
+    try {
+      await mkdir(convDir, { recursive: true })
+      for (const entry of await readdir(convDir, { withFileTypes: true })) {
+        if (entry.isFile() && matchesConversation(entry.name, safeCid)) await rm(join(convDir, entry.name), { force: true })
+      }
+      for (const name of files) await copyOpaque(join(dir, name), join(convDir, name))
       return true
     } catch {
       return false
@@ -160,54 +189,35 @@ export class ConversationSnapshots {
   }
 
   /**
-   * Find the longest strict prefix of `users` (1 <= len < users.length) with a
-   * saved snapshot for `(sessionID, conversationID)` and restore it into
-   * `convDir`. Caller must stop any live `agy` process using `conversationID`
-   * first so SQLite files are not held open.
+   * Keep only the snapshots the continuity record still references (a branch
+   * can only start from those), at most the newest `maxPerSession` of them in
+   * record order. Everything else of this session is removed.
    */
-  async restorePrefix(
-    sessionID: string,
-    conversationID: string,
-    users: readonly string[],
-    convDir: string,
-  ): Promise<SnapshotRestore | undefined> {
-    if (users.length <= 1) return undefined
-    const safeCid = safeSegment(conversationID)
-    if (!safeCid) return undefined
-
-    let matched: { prefixLength: number; dir: string; files: string[] } | undefined
-    for (let len = users.length - 1; len >= 1; len--) {
-      const dir = this.snapshotDir(sessionID, safeCid, prefixHash(users.slice(0, len)))
-      if (!dir) continue
-      try {
-        const entries = await readdir(dir, { withFileTypes: true })
-        const files = entries
-          .filter((entry) => entry.isFile() && matchesConversation(entry.name, safeCid))
-          .map((entry) => entry.name)
-        if (files.length > 0) {
-          matched = { prefixLength: len, dir, files }
-          break
-        }
-      } catch {
-        // Snapshot for this prefix does not exist.
-      }
-    }
-    if (!matched) return undefined
-
+  async retain(sessionID: string, conversationID: string, keys: readonly string[]): Promise<void> {
+    const keep = new Set(keys.slice(-this.maxPerSession))
+    const root = this.sessionDir(sessionID)
+    let convs: string[]
     try {
-      await mkdir(convDir, { recursive: true })
-      const live = await readdir(convDir, { withFileTypes: true })
-      for (const entry of live) {
-        if (entry.isFile() && matchesConversation(entry.name, safeCid)) {
-          await rm(join(convDir, entry.name), { force: true })
-        }
-      }
-      for (const name of matched.files) {
-        await copyOpaque(join(matched.dir, name), join(convDir, name))
-      }
-      return { prefixLength: matched.prefixLength }
+      convs = await readdir(root)
     } catch {
-      return undefined
+      return
+    }
+    for (const cid of convs) {
+      const convPath = join(root, cid)
+      if (cid !== conversationID) {
+        await rm(convPath, { recursive: true, force: true }).catch(() => {})
+        continue
+      }
+      let names: string[]
+      try {
+        names = await readdir(convPath)
+      } catch {
+        continue
+      }
+      for (const name of names) {
+        if (keep.has(name)) continue
+        await rm(join(convPath, name), { recursive: true, force: true }).catch(() => {})
+      }
     }
   }
 
@@ -231,42 +241,6 @@ export class ConversationSnapshots {
       } catch {
         // Best effort.
       }
-    }
-  }
-
-  private async enforceCap(sessionID: string): Promise<void> {
-    const root = this.sessionDir(sessionID)
-    const snapshots: Array<{ dir: string; mtime: number }> = []
-    let convs: string[]
-    try {
-      convs = await readdir(root)
-    } catch {
-      return
-    }
-    for (const cid of convs) {
-      const convPath = join(root, cid)
-      let hashes: string[]
-      try {
-        hashes = await readdir(convPath)
-      } catch {
-        continue
-      }
-      for (const hash of hashes) {
-        if (hash.includes(".tmp-")) continue
-        const dir = join(convPath, hash)
-        try {
-          const info = await stat(dir)
-          if (info.isDirectory()) snapshots.push({ dir, mtime: info.mtimeMs })
-        } catch {
-          // Skip vanished entry.
-        }
-      }
-    }
-    if (snapshots.length <= this.maxPerSession) return
-    snapshots.sort((a, b) => a.mtime - b.mtime)
-    const remove = snapshots.slice(0, snapshots.length - this.maxPerSession)
-    for (const item of remove) {
-      await rm(item.dir, { recursive: true, force: true }).catch(() => {})
     }
   }
 }

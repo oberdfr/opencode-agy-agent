@@ -6,7 +6,7 @@ import { existsSync } from "node:fs"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { checkpoint, isPrefix, prepareCheckpoint } from "../src/prompt.ts"
+import { checkpoint, prepareCheckpoint } from "../src/prompt.ts"
 import { accountAvailable, parseQuota, parseResetDelay } from "../src/accounts-core.mjs"
 import { finalUsage } from "../src/session-manager.ts"
 
@@ -156,12 +156,6 @@ describe("failure classification", () => {
 })
 
 describe("prompt helpers", () => {
-  test("prefix matching drives conversation reuse", () => {
-    expect(isPrefix(["a"], ["a", "b"])).toBe(true)
-    expect(isPrefix(["a", "b"], ["a"])).toBe(false)
-    expect(isPrefix(["a"], ["b"])).toBe(false)
-  })
-
   test("checkpoint replays the whole history without shortening anything", () => {
     const big = "x".repeat(120_000)
     const prompt = [

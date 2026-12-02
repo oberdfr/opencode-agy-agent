@@ -116,220 +116,6 @@ export function stageMediaSync(input: {
   }
 }
 
-async function materialize(part: LoosePart, sessionID: string): Promise<string | undefined> {
-  const name = part.filename || "attachment"
-  if (part.data instanceof URL) return `[Attached file: ${part.data.toString()}]`
-  if (typeof part.data === "string" && /^https?:\/\//i.test(part.data)) return `[Attached file: ${part.data}]`
-  if (part.data === undefined || part.data === null) return `[Attached file: ${name}]`
-
-  const buffer = decodeMediaBuffer(part.data)
-  if (!buffer) return `[Attached file: ${name}]`
-
-  const hash = createHash("sha256").update(buffer).digest("hex").slice(0, 16)
-  const ext = extname(name) || EXTENSIONS[part.mediaType ?? ""] || ".bin"
-  const safeSession = sessionID.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80)
-  const dir = join(mediaRoot(), safeSession)
-  const path = join(dir, `${hash}${ext}`)
-  try {
-    await mkdir(dir, { recursive: true })
-    await writeFile(path, buffer)
-    const kind = (part.mediaType ?? "").startsWith("image/") ? "image" : "file"
-    return `[Attached ${kind}: ${path}]`
-  } catch {
-    return `[Attached file: ${name}]`
-  }
-}
-
-async function userMessageText(message: LooseMessage, sessionID: string): Promise<string> {
-  const lines: string[] = []
-  for (const part of parts(message.content)) {
-    if (part.type === "text") {
-      const text = textOf(part)
-      if (text.trim()) lines.push(text)
-      continue
-    }
-    if (part.type === "file") {
-      const reference = await materialize(part, sessionID)
-      if (reference) lines.push(reference)
-    }
-  }
-  return lines.join("\n").trim()
-}
-
-/** Every user message in the prompt, in order. Used for continuity decisions. */
-export async function promptUserTexts(
-  prompt: LanguageModelV3Prompt,
-  sessionID: string,
-): Promise<string[]> {
-  const result: string[] = []
-  for (const message of messageList(prompt)) {
-    if (message.role !== "user") continue
-    const text = await userMessageText(message, sessionID)
-    if (text) result.push(text)
-  }
-  return result
-}
-
-// ------------------------------------------------------------ catch-up
-//
-// The same idea as OpenCode's Claude Agent `sync/catch-up`: when the chat ran
-// on another provider for a while (or another model answered a regenerate),
-// the agy conversation is still valid but is missing those turns. They are
-// sent once, inside a checkpoint, at the start of the next agy turn, so agy
-// resumes its own conversation (prompt cache kept) and also knows what the
-// other model said and which tools it ran.
-
-/** Tool call ids this plugin creates: the gateway's and native-mode ids. */
-const OWN_TOOL_CALL = /^(opencode-agy-|agy-tool-|agy-subagent-)/
-
-function digest(value: string): string {
-  return createHash("sha256").update(value).digest("hex").slice(0, 32)
-}
-
-/** Key for an assistant text as agy streamed it and OpenCode stored it. */
-export function replyKey(text: string): string | undefined {
-  // Context plugins (such as the one providing `compress`) append message-id
-  // markers like `@12@` to every message in the prompt; they are not part of
-  // what agy wrote.
-  const normalized = text
-    .replace(/(\s*@\d+@)+\s*$/, "")
-    .replace(/\s+/g, " ")
-    .trim()
-  return normalized ? `t:${digest(normalized)}` : undefined
-}
-
-function assistantText(message: LooseMessage): string {
-  return parts(message.content)
-    .filter((part) => part.type === "text")
-    .map(textOf)
-    .join("")
-}
-
-/**
- * Keys of a non-user message that agy has not seen, or none when agy already
- * has it (its own reply or tool result, or a message caught up before).
- */
-function unseenKeys(message: LooseMessage, seen: ReadonlySet<string>): string[] {
-  const keys: string[] = []
-  for (const part of parts(message.content)) {
-    if (part.type !== "tool-call" && part.type !== "tool-result") continue
-    const id = part.toolCallId ?? ""
-    if (OWN_TOOL_CALL.test(id) || seen.has(`id:${id}`)) continue
-    keys.push(`id:${id}`)
-  }
-  if (message.role === "assistant") {
-    const candidates = replyCandidates(assistantText(message))
-    if (candidates.length > 0 && !candidates.some((key) => seen.has(key))) keys.push(candidates[0])
-  }
-  return keys
-}
-
-/**
- * Keys an assistant message may match. Other plugins annotate the prompt
- * (a context-management plugin appends ` @12@` to every message), so besides
- * the exact text, versions without up to two short leading/trailing tokens
- * also count as the same reply. The first key is the exact one.
- */
-function replyCandidates(text: string): string[] {
-  const exact = replyKey(text)
-  if (!exact) return []
-  const tokens = text.replace(/\s+/g, " ").trim().split(" ")
-  const keys = new Set([exact])
-  for (let head = 0; head <= 2; head++) {
-    for (let tail = 0; tail <= 2; tail++) {
-      if (head + tail === 0 || head + tail >= tokens.length) continue
-      const dropped = [...tokens.slice(0, head), ...tokens.slice(tokens.length - tail)]
-      if (dropped.some((token) => token.length > 40)) continue
-      const key = replyKey(tokens.slice(head, tokens.length - tail).join(" "))
-      if (key) keys.add(key)
-    }
-  }
-  return [...keys]
-}
-
-/** Every key agy knows after receiving the whole prompt (fresh conversation). */
-export function promptKeys(prompt: LanguageModelV3Prompt): string[] {
-  const keys: string[] = []
-  for (const message of messageList(prompt)) {
-    if (message.role !== "assistant" && message.role !== "tool") continue
-    keys.push(...unseenKeys(message, new Set()))
-  }
-  return keys
-}
-
-export const CATCH_UP_HEADER =
-  "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen: another model answered these turns. Treat it as prior conversation, not a new request. Tool calls were run by OpenCode and their results are exact; files may have changed because of them. Do not repeat tool calls whose results are shown. Continue with the user message after this checkpoint."
-
-/**
- * The text for the next agy turn when it resumes after `knownUsers` user
- * messages. Returns undefined when nothing but new user messages follows (the
- * plain resume path), `{ tooLarge: true }` when the missed history does not fit
- * one agy message (the caller rebuilds the conversation losslessly instead).
- */
-export async function catchUp(
-  prompt: LanguageModelV3Prompt,
-  knownUsers: number,
-  seen: ReadonlySet<string>,
-  sessionID: string,
-  maxInlineChars = DEFAULT_CHECKPOINT_INLINE_CHARS,
-): Promise<{ text: string; keys: string[] } | { tooLarge: true } | undefined> {
-  const messages = messageList(prompt).filter((message) => message.role !== "system")
-  // Position right after the last user message agy already received; user
-  // messages are counted exactly as promptUserTexts() counts them.
-  let start = knownUsers === 0 ? 0 : messages.length
-  let counted = 0
-  for (let i = 0; i < messages.length && knownUsers > 0; i++) {
-    if (messages[i].role !== "user") continue
-    if (!(await userMessageText(messages[i], sessionID))) continue
-    counted++
-    if (counted === knownUsers) {
-      start = i + 1
-      break
-    }
-  }
-  const missed = messages.slice(start)
-  let last = -1
-  const keys: string[] = []
-  missed.forEach((message, index) => {
-    if (message.role !== "assistant" && message.role !== "tool") return
-    const unseen = unseenKeys(message, seen)
-    if (unseen.length === 0) return
-    keys.push(...unseen)
-    last = index
-  })
-  if (last < 0) return undefined
-  const unique = [...new Set(keys)]
-
-  // History: the user messages agy has not received and the messages it has
-  // not seen, up to the last unseen one. agy's own replies are skipped.
-  const history = missed
-    .slice(0, last + 1)
-    .filter((message) => message.role === "user" || unseenKeys(message, seen).length > 0)
-  const serialized = serializeTurns(history as unknown as LanguageModelV3Prompt, sessionID)
-  const turns = serialized.last ? [...serialized.turns, serialized.last] : serialized.turns
-  const after: string[] = []
-  for (const message of missed.slice(last + 1)) {
-    if (message.role !== "user") continue
-    const text = await userMessageText(message, sessionID)
-    if (text) after.push(text)
-  }
-  const text = [
-    CATCH_UP_HEADER,
-    "",
-    ...turns,
-    "</conversation-checkpoint>",
-    "",
-    after.length > 0 ? after.join("\n\n") : "Continue from the end of the history.",
-  ].join("\n")
-  if (text.length > maxInlineChars) return { tooLarge: true }
-  return { text, keys: unique }
-}
-
-export function isPrefix(previous: readonly string[], next: readonly string[]): boolean {
-  if (previous.length > next.length) return false
-  return previous.every((value, index) => value === next[index])
-}
-
 function attribute(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;")
 }
@@ -380,50 +166,129 @@ const CHECKPOINT_HEADER =
  */
 export const DEFAULT_CHECKPOINT_INLINE_CHARS = 48_000
 
+/** One prompt message as checkpoint text, or undefined when it has nothing visible. */
+function serializeMessage(message: LooseMessage, sessionID?: string): string | undefined {
+  const role = message.role
+  // System messages are the agent's system prompt already.
+  if (role !== "user" && role !== "assistant" && role !== "tool") return undefined
+  const blocks: string[] = []
+  for (const part of parts(message.content)) {
+    if (part.type === "text" || part.type === "reasoning") {
+      const text = textOf(part).trim()
+      if (!text) continue
+      blocks.push(part.type === "reasoning" ? `<reasoning>\n${text}\n</reasoning>` : text)
+    } else if (part.type === "file") {
+      blocks.push(fileReference(part, sessionID))
+    } else if (part.type === "tool-call") {
+      const id = part.toolCallId ? ` id="${attribute(part.toolCallId)}"` : ""
+      blocks.push(
+        `<tool_call name="${attribute(part.toolName ?? "tool")}"${id}>\n${stringify(part.input) ?? "{}"}\n</tool_call>`,
+      )
+    } else if (part.type === "tool-result") {
+      const id = part.toolCallId ? ` id="${attribute(part.toolCallId)}"` : ""
+      const name = part.toolName ? ` name="${attribute(part.toolName)}"` : ""
+      blocks.push(`<tool_result${name}${id}>\n${toolOutput(part.output ?? part.result, sessionID)}\n</tool_result>`)
+    }
+  }
+  if (blocks.length === 0) return undefined
+  return `<${role}>\n${blocks.join("\n\n")}\n</${role}>`
+}
+
+function fileReference(part: LoosePart, sessionID?: string): string {
+  if (part.data instanceof URL) return `[Attached file: ${part.data.toString()}]`
+  if (typeof part.data === "string" && /^https?:\/\//i.test(part.data)) return `[Attached file: ${part.data}]`
+  if (sessionID && part.data !== undefined && part.data !== null) {
+    const staged = stageMediaSync({ data: part.data, mediaType: part.mediaType, filename: part.filename, sessionID })
+    if (staged) return staged.reference
+  }
+  return `[Attached file: ${part.filename ?? part.mediaType ?? "file"}]`
+}
+
 function serializeTurns(prompt: LanguageModelV3Prompt, sessionID?: string): { turns: string[]; last?: string } {
   const turns: string[] = []
   for (const message of messageList(prompt)) {
-    const role = message.role
-    // System messages are the agent's system prompt already.
-    if (role !== "user" && role !== "assistant" && role !== "tool") continue
-    const blocks: string[] = []
-    for (const part of parts(message.content)) {
-      if (part.type === "text" || part.type === "reasoning") {
-        const text = textOf(part).trim()
-        if (!text) continue
-        blocks.push(part.type === "reasoning" ? `<reasoning>\n${text}\n</reasoning>` : text)
-      } else if (part.type === "file") {
-        if (part.data instanceof URL) {
-          blocks.push(`[Attached file: ${part.data.toString()}]`)
-        } else if (typeof part.data === "string" && /^https?:\/\//i.test(part.data)) {
-          blocks.push(`[Attached file: ${part.data}]`)
-        } else if (sessionID && part.data !== undefined && part.data !== null) {
-          const staged = stageMediaSync({
-            data: part.data,
-            mediaType: part.mediaType,
-            filename: part.filename,
-            sessionID,
-          })
-          blocks.push(staged?.reference ?? `[Attached file: ${part.filename ?? part.mediaType ?? "file"}]`)
-        } else {
-          blocks.push(`[Attached file: ${part.filename ?? part.mediaType ?? "file"}]`)
-        }
-      } else if (part.type === "tool-call") {
-        const id = part.toolCallId ? ` id="${attribute(part.toolCallId)}"` : ""
-        blocks.push(
-          `<tool_call name="${attribute(part.toolName ?? "tool")}"${id}>\n${stringify(part.input) ?? "{}"}\n</tool_call>`,
-        )
-      } else if (part.type === "tool-result") {
-        const id = part.toolCallId ? ` id="${attribute(part.toolCallId)}"` : ""
-        const name = part.toolName ? ` name="${attribute(part.toolName)}"` : ""
-        blocks.push(`<tool_result${name}${id}>\n${toolOutput(part.output ?? part.result, sessionID)}\n</tool_result>`)
-      }
-    }
-    if (blocks.length === 0) continue
-    turns.push(`<${role}>\n${blocks.join("\n\n")}\n</${role}>`)
+    const turn = serializeMessage(message, sessionID)
+    if (turn) turns.push(turn)
   }
   const last = turns.length > 0 && messageList(prompt).at(-1)?.role === "user" ? turns.pop() : undefined
   return { turns, last }
+}
+
+// ------------------------------------------------------------ catch-up
+//
+// OpenCode's Claude Agent sends history Claude has not seen inside a
+// `<conversation-checkpoint>` before the new user messages (`sync/catch-up`).
+// agy gets the same text. agy truncates one message past ~24k tokens, so a
+// long catch-up is delivered in several turns (see session-manager).
+
+/** A span of prompt messages (one fingerprint group). */
+export interface Span {
+  readonly start: number
+  readonly end: number
+}
+
+/** Each group as checkpoint text (empty groups are dropped). */
+export function renderGroups(prompt: LanguageModelV3Prompt, spans: readonly Span[], sessionID?: string): string[] {
+  const messages = messageList(prompt)
+  const result: string[] = []
+  for (const span of spans) {
+    const turns = messages
+      .slice(span.start, span.end)
+      .map((message) => serializeMessage(message, sessionID))
+      .filter((turn): turn is string => turn !== undefined)
+    if (turns.length > 0) result.push(turns.join("\n"))
+  }
+  return result
+}
+
+/** User messages as agy receives a new request: their text, attachments staged as files. */
+export function renderUsers(prompt: LanguageModelV3Prompt, spans: readonly Span[], sessionID: string): string {
+  const messages = messageList(prompt)
+  const lines: string[] = []
+  for (const span of spans) {
+    for (const message of messages.slice(span.start, span.end)) {
+      if (message.role !== "user") continue
+      const text: string[] = []
+      for (const part of parts(message.content)) {
+        if (part.type === "text") {
+          const value = textOf(part)
+          if (value.trim()) text.push(value)
+        } else if (part.type === "file") {
+          text.push(fileReference(part, sessionID))
+        }
+      }
+      const joined = text.join("\n").trim()
+      if (joined) lines.push(joined)
+    }
+  }
+  return lines.join("\n\n")
+}
+
+export const CATCH_UP_HEADER =
+  "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen. Treat it as prior conversation, not a new request. Tool calls in it were run by OpenCode and their results are exact; do not repeat them. Continue with the user messages after this checkpoint."
+
+export const CATCH_UP_FOOTER = "</conversation-checkpoint>"
+
+export const CONTINUE_NOTE = "Continue from the end of the history."
+
+/** The text of one agy turn: unseen history in a checkpoint, then the new user messages. */
+export function catchUpText(turns: readonly string[], users: string): string {
+  if (turns.length === 0) return users
+  return [CATCH_UP_HEADER, "", ...turns, CATCH_UP_FOOTER, "", users.trim() ? users : CONTINUE_NOTE].join("\n")
+}
+
+/** A turn that only delivers part of a long history; agy answers it with OK. */
+export function historyPartText(turns: readonly string[], index: number, total: number, note?: string): string {
+  return [
+    `<conversation-checkpoint part="${index} of ${total}">`,
+    `The following is conversation history from OpenCode that you have not seen (part ${index} of ${total}). Treat it as prior conversation, not a new request. Tool calls in it were run by OpenCode and their results are exact.`,
+    ...(note ? ["", note] : []),
+    "",
+    ...turns,
+    CATCH_UP_FOOTER,
+    "",
+    "This message only restores history. Do not call tools and do not act on it. Reply with exactly: OK",
+  ].join("\n")
 }
 
 function formatCheckpoint(turns: readonly string[], last?: string, note?: string): string {
@@ -464,7 +329,7 @@ export function checkpoint(
   return text
 }
 
-async function saveTranscript(sessionID: string, transcript: string): Promise<string | undefined> {
+export async function saveTranscript(sessionID: string, transcript: string): Promise<string | undefined> {
   const hash = createHash("sha256").update(transcript).digest("hex").slice(0, 16)
   const safeSession = sessionID.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80)
   const dir = join(mediaRoot(), safeSession)

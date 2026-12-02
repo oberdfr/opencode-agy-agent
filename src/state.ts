@@ -1,23 +1,25 @@
 /** Persisted per-OpenCode-session agy conversation state. */
 
 import type { AgyUsage } from "./agy.js"
+import type { Checkpoint } from "./sync.js"
 
 export interface ConversationState {
   conversationID: string
   /** Exact agy slug (including effort) the conversation was started with. */
   model: string
   directory: string
-  /** User messages agy has already received, in order. */
-  users: string[]
+  /**
+   * Fingerprints of every prompt group agy has in its conversation, with the
+   * snapshots that can restore it at a boundary (see `sync.ts`).
+   */
+  history?: Checkpoint[]
+  /** Pre-fingerprint records: user messages agy received. Read for migration only. */
+  users?: string[]
   /** Cumulative usage reported by the last result. */
   lastUsage?: AgyUsage
-  /**
-   * Keys of the assistant texts and tool calls agy has seen in this
-   * conversation (its own replies and turns caught up from other providers).
-   * Absent in state written before catch-up existed.
-   */
-  seen?: string[]
-  /** The last turn ended at a tool boundary; resume with a fresh transcript. */
+  /** agy ran its own tools (no bridge): the replies after the record are its own. */
+  ownsReply?: boolean
+  /** The last turn was cancelled; agy owns its partial reply. */
   interrupted?: boolean
   updatedAt: number
 }
@@ -117,8 +119,18 @@ function isState(value: unknown): value is ConversationState {
     typeof record.conversationID === "string" &&
     typeof record.model === "string" &&
     typeof record.directory === "string" &&
-    Array.isArray(record.users) &&
-    record.users.every((item) => typeof item === "string") &&
+    (record.history === undefined ||
+      (Array.isArray(record.history) &&
+        record.history.every(
+          (item) =>
+            item !== null &&
+            typeof item === "object" &&
+            typeof (item as Record<string, unknown>).hash === "string" &&
+            ((item as Record<string, unknown>).snap === undefined ||
+              typeof (item as Record<string, unknown>).snap === "string"),
+        ))) &&
+    (record.users === undefined ||
+      (Array.isArray(record.users) && record.users.every((item) => typeof item === "string"))) &&
     (record.interrupted === undefined || typeof record.interrupted === "boolean") &&
     typeof record.updatedAt === "number"
   )

@@ -6,6 +6,7 @@
  * spawns it, relays its stream, and keeps OpenCode's session/history mapping.
  */
 
+import { AssistantMessage, ToolMessage, type ToolResultPart } from "@opencode/ai"
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
 import { fileURLToPath } from "node:url"
 import type { Credential } from "@opencode/schema/credential"
@@ -31,6 +32,19 @@ import { discoverModels, FALLBACK_MODELS, groupModels, type AgyModel, type RawMo
 import { AgyRunner } from "./session-manager.js"
 import { readSettings, INTEGRATION_ID, PACKAGE, PROVIDER_ID } from "./settings.js"
 import { SessionStore, type StorageLike } from "./state.js"
+
+/** OpenCode records stopped tools (a plain permission rejection included) with this structured error. */
+function isAborted(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false
+  const error = (value as { error?: unknown }).error
+  return !!error && typeof error === "object" && (error as { type?: unknown }).type === "aborted"
+}
+
+function flagToolError(part: ToolResultPart): ToolResultPart {
+  if (part.result.type !== "error") return part
+  const flags = { ...part.providerMetadata?.[PROVIDER_ID], toolError: true, toolAborted: isAborted(part.result.value) }
+  return { ...part, providerMetadata: { ...part.providerMetadata, [PROVIDER_ID]: flags } }
+}
 
 const CACHE_KEY = "catalog"
 const CACHE_TTL = 24 * 60 * 60 * 1000
@@ -304,7 +318,23 @@ export default Plugin.define({
       event.options.agyAgentID = event.agent
       event.options.agySessionID = event.sessionID
     }
-    await ctx.session.hook("context", applyHost, { providerID: PROVIDER_ID })
+    await ctx.session.hook(
+      "context",
+      async (event) => {
+        await applyHost(event)
+        // Keep a tool's error status, and whether OpenCode stopped it (a
+        // permission rejection included), before the AI SDK bridge flattens
+        // error results to text: the gateway answers agy's MCP call with it.
+        // Claude Agent's session hook does the same.
+        event.messages = event.messages.map((message) => {
+          if (message.role === "tool") return new ToolMessage({ ...message, content: message.content.map(flagToolError) })
+          if (message.role !== "assistant") return message
+          const content = message.content.map((part) => (part.type === "tool-result" ? flagToolError(part) : part))
+          return new AssistantMessage({ ...message, content })
+        }) as typeof event.messages
+      },
+      { providerID: PROVIDER_ID },
+    )
     await ctx.session.hook("generate", applyHost, { providerID: PROVIDER_ID })
     await ctx.session.hook("compaction", applyHost, { providerID: PROVIDER_ID })
 

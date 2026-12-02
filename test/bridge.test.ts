@@ -246,7 +246,7 @@ describe("gateway HTTP bridge", () => {
     expect(JSON.parse(call.input)).toEqual({ command: "ls" })
 
     const resolved = gateway.resolve("session-1", toolPrompt(call.id, "bridge-ok"))
-    expect(resolved).toEqual({ resolved: 1, aborted: false })
+    expect(resolved).toMatchObject({ resolved: 1, aborted: false })
 
     const response = await responsePromise
     expect(response.status).toBe(200)
@@ -367,7 +367,7 @@ describe("gateway HTTP bridge", () => {
     ] as unknown as LanguageModelV3Prompt
 
     const resolved = gateway.resolve("session-media", promptWithMedia)
-    expect(resolved).toEqual({ resolved: 1, aborted: false })
+    expect(resolved).toMatchObject({ resolved: 1, aborted: false })
     const result = (await (await responsePromise).json()) as {
       content: Array<{ type: string; text: string }>
       isError: boolean

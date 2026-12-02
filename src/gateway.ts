@@ -59,6 +59,8 @@ interface Session {
   /** Tool calls that arrived after the previous step closed its stream; flushed on resume. */
   readonly queued: ToolCall[]
   readonly pending: Map<string, Pending>
+  /** Set while agy only receives history: every tool call fails with this text. */
+  rejecting?: string
 }
 
 const MAX_BODY = 32 * 1024 * 1024
@@ -273,6 +275,7 @@ export class AgyToolGateway {
       session.parkTimer = undefined
     }
     session.tools = tools
+    session.rejecting = undefined
     session.emit = hooks.emit
     session.park = hooks.park
     session.detached = false
@@ -281,6 +284,29 @@ export class AgyToolGateway {
       for (const call of queued) this.emitCall(session, call)
       if (session.pending.size > 0) this.schedulePark(session)
     }
+  }
+
+  /**
+   * Answer every tool call with an error until the next `register()`. Used
+   * while the plugin delivers history parts, when there is no OpenCode step to
+   * run a tool in. The tool list stays available for agy's MCP startup.
+   */
+  reject(sessionID: string, tools: readonly LanguageModelV3FunctionTool[], message: string): void {
+    let session = this.sessions.get(sessionID)
+    if (!session) {
+      session = { tools, detached: false, queued: [], pending: new Map() }
+      this.sessions.set(sessionID, session)
+    }
+    if (session.parkTimer) {
+      clearTimeout(session.parkTimer)
+      session.parkTimer = undefined
+    }
+    session.tools = tools
+    session.emit = undefined
+    session.park = undefined
+    session.detached = false
+    session.queued.length = 0
+    session.rejecting = message
   }
 
   /**
@@ -334,9 +360,9 @@ export class AgyToolGateway {
    * and attach their paths to the resolved tool result so agy can inspect them
    * immediately with its scoped `read_file` tool.
    */
-  resolve(sessionID: string, prompt: LanguageModelV3Prompt): { resolved: number; aborted: boolean } {
+  resolve(sessionID: string, prompt: LanguageModelV3Prompt): { resolved: number; aborted: boolean; ids: string[] } {
     const session = this.sessions.get(sessionID)
-    if (!session || session.pending.size === 0) return { resolved: 0, aborted: false }
+    if (!session || session.pending.size === 0) return { resolved: 0, aborted: false, ids: [] }
     let aborted = false
     const matched: Array<{ call: Pending; result: ToolResult }> = []
     let lastResolvedIndex = -1
@@ -383,7 +409,7 @@ export class AgyToolGateway {
       }
       for (const entry of matched) entry.call.resolve(entry.result)
     }
-    return { resolved: matched.length, aborted }
+    return { resolved: matched.length, aborted, ids: matched.map((entry) => entry.call.id) }
   }
 
   clear(sessionID: string, message: string): void {
@@ -436,6 +462,7 @@ export class AgyToolGateway {
   }
 
   private call(session: Session, name: string, input: unknown): Promise<ToolResult> {
+    if (session.rejecting) return Promise.resolve(text(session.rejecting, true))
     if (!session.emit && !session.detached) {
       return Promise.resolve(text("No OpenCode model step is waiting for a tool call.", true))
     }
