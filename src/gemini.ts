@@ -8,7 +8,7 @@
  * no tools.
  */
 
-import { constants } from "node:fs"
+import { constants, existsSync, readFileSync } from "node:fs"
 import { access, copyFile, mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { delimiter, dirname, isAbsolute, join } from "node:path"
 import { CALL_TIMEOUT_SECONDS } from "./gateway.js"
@@ -79,13 +79,24 @@ async function write(path: string, config: McpConfig): Promise<void> {
 function isOurs(entry: unknown, clientPath: string): boolean {
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false
   const args = (entry as Record<string, unknown>).args
-  // The current client, or one from another checkout of this plugin.
-  return (
-    Array.isArray(args) &&
-    args.some(
-      (arg) => typeof arg === "string" && (arg === clientPath || /opencode-agy-agent[\\/]src[\\/]mcp-client\.mjs$/.test(arg)),
-    )
-  )
+  // The current client, or one from another checkout of this plugin (a
+  // worktree or clone under any directory name), or a stale entry whose
+  // client file no longer exists. A test checkout that wrote its own path and
+  // was then deleted must never lock the installed plugin out of its bridge.
+  return Array.isArray(args) && args.some((arg) => typeof arg === "string" && isPluginClient(arg, clientPath))
+}
+
+function isPluginClient(arg: string, clientPath: string): boolean {
+  if (arg === clientPath) return true
+  if (!/[\\/]src[\\/]mcp-client\.mjs$/.test(arg)) return false
+  if (/opencode-agy-agent[\\/]src[\\/]mcp-client\.mjs$/.test(arg)) return true
+  if (!existsSync(arg)) return true
+  try {
+    const manifest = JSON.parse(readFileSync(join(dirname(arg), "..", "package.json"), "utf8")) as { name?: unknown }
+    return manifest.name === "opencode-agy-agent"
+  } catch {
+    return false
+  }
 }
 
 function same(entry: unknown, desired: McpServerEntry): boolean {

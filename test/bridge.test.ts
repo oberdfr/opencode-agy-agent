@@ -455,6 +455,23 @@ describe("mcp_config.json entry", () => {
     const foreign = await ensureMcpServer({ clientPath: client, command: "node" })
     expect(foreign.ok).toBe(false)
     expect(JSON.parse(await readFile(config, "utf8")).mcpServers[MCP_SERVER].command).toBe("other")
+
+    // A deleted test worktree of this plugin (any directory name) left its
+    // path behind: the installed plugin must take the entry back.
+    const stale = "/tmp/gone-scratch/wt/src/mcp-client.mjs"
+    await writeFile(config, JSON.stringify({ mcpServers: { [MCP_SERVER]: { command: "/usr/bin/node", args: [stale] } } }))
+    const reclaimed = await ensureMcpServer({ clientPath: client, command: "node" })
+    expect(reclaimed.ok).toBe(true)
+    expect(JSON.parse(await readFile(config, "utf8")).mcpServers[MCP_SERVER].args).toEqual([client])
+
+    // Someone else's existing mcp-client.mjs stays theirs.
+    const otherDir = join(dir, "other-tool")
+    await mkdir(join(otherDir, "src"), { recursive: true })
+    await writeFile(join(otherDir, "package.json"), JSON.stringify({ name: "someone-else" }))
+    await writeFile(join(otherDir, "src", "mcp-client.mjs"), "")
+    const theirs = join(otherDir, "src", "mcp-client.mjs")
+    await writeFile(config, JSON.stringify({ mcpServers: { [MCP_SERVER]: { command: "/usr/bin/node", args: [theirs] } } }))
+    expect((await ensureMcpServer({ clientPath: client, command: "node" })).ok).toBe(false)
   })
 })
 
