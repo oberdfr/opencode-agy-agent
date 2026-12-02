@@ -260,7 +260,7 @@ See [`PARITY.md`](./PARITY.md) for the full comparison. Short version:
 cd ~/.config/opencode/opencode-agy-agent
 npm install
 npm run typecheck
-npm test          # 45 tests across unit, accounts, gateway and snapshots
+npm test          # 46 tests across unit, accounts, gateway and snapshots
 ```
 
 Live smoke test:

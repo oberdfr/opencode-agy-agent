@@ -309,6 +309,74 @@ describe("multiple accounts", () => {
     expect(failure.message).toBe('Antigravity CLI failed to run: unknown agent "x" (available: y)')
   })
 
+  test("a turn answered by another provider reaches agy as a catch-up in the same conversation", async () => {
+    const { CATCH_UP_HEADER } = await import("../src/prompt.ts")
+    await writeFile(join(root, "data", "quota.json"), JSON.stringify({ selected: "acct-test0002", accounts: {} }))
+    const { runner, gateway } = await makeRunner("acct-test0002")
+    const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
+    const assistant = (text: string) => ({ role: "assistant" as const, content: [{ type: "text" as const, text }] })
+    const turn = (prompt: unknown[]) => ({ ...request("ses_switch", []), prompt }) as never
+    const sent = async (before: number) =>
+      (await entries())
+        .slice(before)
+        .filter((entry) => entry.kind === "turn")
+        .map((entry) => String(entry.text))
+    try {
+      // 1. agy answers the first message.
+      let before = (await entries()).length
+      const first = [user("first question")]
+      expect((await runner.run(turn(first))).result?.status).toBe("SUCCESS")
+      expect(await sent(before)).toEqual(["first question"])
+
+      // 2. Another provider answers the next message and runs a tool; then
+      //    the user goes back to agy.
+      const foreign = [
+        ...first,
+        assistant("hello from added"),
+        user("second question"),
+        {
+          role: "assistant" as const,
+          content: [
+            { type: "text" as const, text: "Claude reads the file." },
+            { type: "tool-call" as const, toolCallId: "toolu_01", toolName: "read", input: { filePath: "a.txt" } },
+          ],
+        },
+        {
+          role: "tool" as const,
+          content: [
+            { type: "tool-result" as const, toolCallId: "toolu_01", toolName: "read", output: { type: "text" as const, value: "FILE-CONTENT-42" } },
+          ],
+        },
+        assistant("Claude's final answer."),
+        user("third question"),
+      ]
+      before = (await entries()).length
+      expect((await runner.run(turn(foreign))).result?.status).toBe("SUCCESS")
+      const [caught] = await sent(before)
+      expect(caught.startsWith(CATCH_UP_HEADER)).toBe(true)
+      for (const piece of ["second question", "Claude reads the file.", "toolu_01", "FILE-CONTENT-42", "Claude's final answer."]) {
+        expect(caught).toContain(piece)
+      }
+      // agy's own reply and the first question are not sent again.
+      expect(caught).not.toContain("hello from added")
+      expect(caught).not.toContain("first question")
+      expect(caught.trimEnd().endsWith("third question")).toBe(true)
+
+      // 3. Back on agy only: a plain resume, nothing caught up twice.
+      before = (await entries()).length
+      // A context plugin may append a message-id marker to each message.
+      const next = [...foreign, assistant("hello from added\n\n@7@"), user("fourth question")]
+      expect((await runner.run(turn(next))).result?.status).toBe("SUCCESS")
+      expect(await sent(before)).toEqual(["fourth question"])
+      // Still one agy process: the conversation was resumed, not rebuilt.
+      const spawned = (await entries()).filter((entry) => entry.kind === "turn" && String(entry.text).includes("question"))
+      expect(new Set(spawned.map((entry) => entry.conversation)).size).toBe(1)
+    } finally {
+      await runner.stopAll()
+      await gateway.close?.()
+    }
+  })
+
   test("the account selected in OpenCode is used, not the system sign-in", async () => {
     const before = (await entries()).length
     const { runner, gateway } = await makeRunner("acct-test0002")

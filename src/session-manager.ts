@@ -32,11 +32,14 @@ import { MCP_SERVER, agentBody, ensureAgentFile, removeAgentFile, utilityBody, t
 import type { AgyToolGateway, ToolCall } from "./gateway.js"
 import {
   DEFAULT_CHECKPOINT_INLINE_CHARS,
+  catchUp,
   flattenPrompt,
   isPrefix,
   mediaRoot,
   prepareCheckpoint,
+  promptKeys,
   promptUserTexts,
+  replyKey,
 } from "./prompt.js"
 import type { AgySettings } from "./settings.js"
 import { ConversationSnapshots, cleanupConversationFiles, conversationsDir } from "./snapshots.js"
@@ -160,6 +163,16 @@ interface Retry {
   text: string
   tried: string[]
   freshFallback?: boolean
+  /** What agy has seen when the retry keeps the conversation. */
+  seen?: string[]
+}
+
+const MAX_SEEN = 2_000
+
+function withReply(seen: readonly string[], reply: string): string[] {
+  const key = replyKey(reply)
+  const next = key && !seen.includes(key) ? [...seen, key] : [...seen]
+  return next.length > MAX_SEEN ? next.slice(next.length - MAX_SEEN) : next
 }
 
 const MAX_ACCOUNT_RETRIES = 8
@@ -384,6 +397,28 @@ export class AgyRunner {
     return next
   }
 
+  /**
+   * Missed turns from other providers after `knownUsers` user messages:
+   * undefined when there are none, "rebuild" when they are too large for one
+   * agy message (the conversation is then rebuilt losslessly). State written
+   * before catch-up existed has no `seen` and keeps the old behavior.
+   */
+  private async catchUp(
+    prompt: LanguageModelV3Prompt,
+    knownUsers: number,
+    seen: string[] | undefined,
+    sessionID: string,
+  ): Promise<{ text: string; keys: string[] } | "rebuild" | undefined> {
+    if (!seen) return undefined
+    const caught = await catchUp(prompt, knownUsers, new Set(seen), sessionID)
+    if (!caught) return undefined
+    if ("tooLarge" in caught) return "rebuild"
+    if (process.env.AGY_AGENT_DEBUG) {
+      console.error("[agy-agent] catch-up", JSON.stringify({ sessionID, knownUsers, keys: caught.keys.length, chars: caught.text.length }))
+    }
+    return caught
+  }
+
   private agentPathFor(entry: Entry | undefined): string | undefined {
     return entry?.agentPath
   }
@@ -402,11 +437,14 @@ export class AgyRunner {
     let text = ""
     let conversationID: string | undefined
     let accountID: string | undefined
+    // What agy will have seen once this request's text is delivered.
+    let seen: string[] = state?.seen ?? promptKeys(request.prompt)
 
     if (retry) {
       conversationID = retry.conversationID
       text = retry.text
       accountID = retry.accountID
+      seen = retry.conversationID ? (retry.seen ?? seen) : promptKeys(request.prompt)
     } else if (pending) {
       if (!entry || !entry.process.alive) {
         // The warm process died while a tool was running. There is no harness
@@ -417,6 +455,7 @@ export class AgyRunner {
         entry = undefined
         conversationID = undefined
         text = await prepareCheckpoint(request.prompt, sessionID)
+        seen = promptKeys(request.prompt)
       } else {
         const resolved = this.gateway.resolve(sessionID, request.prompt)
         if (resolved.resolved === 0) {
@@ -424,6 +463,7 @@ export class AgyRunner {
           await this.closeEntry(sessionID)
           entry = undefined
           text = await prepareCheckpoint(request.prompt, sessionID)
+          seen = promptKeys(request.prompt)
         } else if (resolved.aborted) {
           this.gateway.clear(sessionID, "The OpenCode turn was cancelled.")
           await this.closeEntry(sessionID)
@@ -448,6 +488,17 @@ export class AgyRunner {
       if (resume) {
         conversationID = state!.conversationID
         text = users.slice(state!.users.length).join("\n\n")
+        // Turns answered by another provider meanwhile reach agy as a
+        // checkpoint before the new message, in the same conversation.
+        const caught = await this.catchUp(request.prompt, state!.users.length, state!.seen, sessionID)
+        if (caught === "rebuild") {
+          conversationID = undefined
+          text = await prepareCheckpoint(request.prompt, sessionID)
+          seen = promptKeys(request.prompt)
+        } else if (caught) {
+          text = caught.text
+          seen = [...(state!.seen ?? []), ...caught.keys]
+        }
         // Switching model/effort on the same --conversation works natively in
         // agy (including Gemini <-> Claude), preserving full history without
         // replay. Mark speculative so any unexpected error before output falls
@@ -474,6 +525,15 @@ export class AgyRunner {
           conversationID = state!.conversationID
           text = users.slice(rewound.prefixLength).join("\n\n")
           resumedSpeculative = true
+          const caught = await this.catchUp(request.prompt, rewound.prefixLength, state!.seen, sessionID)
+          if (caught === "rebuild") {
+            conversationID = undefined
+            text = await prepareCheckpoint(request.prompt, sessionID)
+            seen = promptKeys(request.prompt)
+          } else if (caught) {
+            text = caught.text
+            seen = [...(state!.seen ?? []), ...caught.keys]
+          }
           if (process.env.AGY_AGENT_DEBUG) {
             console.error(
               "[agy-agent] rewind",
@@ -483,6 +543,7 @@ export class AgyRunner {
         } else {
           conversationID = undefined
           text = await prepareCheckpoint(request.prompt, sessionID)
+          seen = promptKeys(request.prompt)
         }
       } else {
         conversationID = undefined
@@ -490,6 +551,7 @@ export class AgyRunner {
           users.length > 1
             ? await prepareCheckpoint(request.prompt, sessionID)
             : users[users.length - 1] ?? flattenPrompt(request.prompt)
+        seen = promptKeys(request.prompt)
       }
     }
 
@@ -589,8 +651,17 @@ export class AgyRunner {
     // Whether this attempt already produced anything the user saw; decides
     // what a quota retry on another account resends.
     let emitted = false
+    // The assistant text of this request, as OpenCode will store it; its key
+    // tells a later turn that agy wrote it (see catchUp()).
+    let reply = ""
     const onEvent = (event: AgyEvent) => {
-      if (event.event === "step_update") emitted = true
+      if (event.event === "step_update") {
+        emitted = true
+        const step = event.step_update
+        if ((step.step_type === "agent_response" || (!step.step_type && step.text_delta)) && typeof step.text_delta === "string") {
+          reply += step.text_delta
+        }
+      }
       request.onEvent(event)
     }
     this.gateway.register(sessionID, request.tools, {
@@ -632,6 +703,7 @@ export class AgyRunner {
             model: request.model,
             directory: request.directory,
             users: resultUsers,
+            seen: withReply(seen, reply),
             lastUsage: entry.process.stepUsage ?? state?.lastUsage,
             interrupted: false,
             updatedAt: Date.now(),
@@ -702,6 +774,7 @@ export class AgyRunner {
               conversationID: conversation,
               text: retryText,
               tried,
+              seen,
             })
             // Usage reported by the failed attempt still counts.
             const failed = finalUsage(result.usage, current.process.stepUsage, current.reportedUsage, current.reportedSum)
@@ -749,6 +822,7 @@ export class AgyRunner {
             model: request.model,
             directory: request.directory,
             users: resultUsers,
+            seen: withReply(seen, result.response && result.response.startsWith(reply) ? result.response : reply),
             lastUsage: result.usage ?? state?.lastUsage,
             interrupted: status !== "SUCCESS",
             updatedAt: Date.now(),

@@ -170,6 +170,161 @@ export async function promptUserTexts(
   return result
 }
 
+// ------------------------------------------------------------ catch-up
+//
+// The same idea as OpenCode's Claude Agent `sync/catch-up`: when the chat ran
+// on another provider for a while (or another model answered a regenerate),
+// the agy conversation is still valid but is missing those turns. They are
+// sent once, inside a checkpoint, at the start of the next agy turn, so agy
+// resumes its own conversation (prompt cache kept) and also knows what the
+// other model said and which tools it ran.
+
+/** Tool call ids this plugin creates: the gateway's and native-mode ids. */
+const OWN_TOOL_CALL = /^(opencode-agy-|agy-tool-|agy-subagent-)/
+
+function digest(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 32)
+}
+
+/** Key for an assistant text as agy streamed it and OpenCode stored it. */
+export function replyKey(text: string): string | undefined {
+  // Context plugins (such as the one providing `compress`) append message-id
+  // markers like `@12@` to every message in the prompt; they are not part of
+  // what agy wrote.
+  const normalized = text
+    .replace(/(\s*@\d+@)+\s*$/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+  return normalized ? `t:${digest(normalized)}` : undefined
+}
+
+function assistantText(message: LooseMessage): string {
+  return parts(message.content)
+    .filter((part) => part.type === "text")
+    .map(textOf)
+    .join("")
+}
+
+/**
+ * Keys of a non-user message that agy has not seen, or none when agy already
+ * has it (its own reply or tool result, or a message caught up before).
+ */
+function unseenKeys(message: LooseMessage, seen: ReadonlySet<string>): string[] {
+  const keys: string[] = []
+  for (const part of parts(message.content)) {
+    if (part.type !== "tool-call" && part.type !== "tool-result") continue
+    const id = part.toolCallId ?? ""
+    if (OWN_TOOL_CALL.test(id) || seen.has(`id:${id}`)) continue
+    keys.push(`id:${id}`)
+  }
+  if (message.role === "assistant") {
+    const candidates = replyCandidates(assistantText(message))
+    if (candidates.length > 0 && !candidates.some((key) => seen.has(key))) keys.push(candidates[0])
+  }
+  return keys
+}
+
+/**
+ * Keys an assistant message may match. Other plugins annotate the prompt
+ * (a context-management plugin appends ` @12@` to every message), so besides
+ * the exact text, versions without up to two short leading/trailing tokens
+ * also count as the same reply. The first key is the exact one.
+ */
+function replyCandidates(text: string): string[] {
+  const exact = replyKey(text)
+  if (!exact) return []
+  const tokens = text.replace(/\s+/g, " ").trim().split(" ")
+  const keys = new Set([exact])
+  for (let head = 0; head <= 2; head++) {
+    for (let tail = 0; tail <= 2; tail++) {
+      if (head + tail === 0 || head + tail >= tokens.length) continue
+      const dropped = [...tokens.slice(0, head), ...tokens.slice(tokens.length - tail)]
+      if (dropped.some((token) => token.length > 40)) continue
+      const key = replyKey(tokens.slice(head, tokens.length - tail).join(" "))
+      if (key) keys.add(key)
+    }
+  }
+  return [...keys]
+}
+
+/** Every key agy knows after receiving the whole prompt (fresh conversation). */
+export function promptKeys(prompt: LanguageModelV3Prompt): string[] {
+  const keys: string[] = []
+  for (const message of messageList(prompt)) {
+    if (message.role !== "assistant" && message.role !== "tool") continue
+    keys.push(...unseenKeys(message, new Set()))
+  }
+  return keys
+}
+
+export const CATCH_UP_HEADER =
+  "<conversation-checkpoint>\nThe following is conversation history from OpenCode that you have not seen: another model answered these turns. Treat it as prior conversation, not a new request. Tool calls were run by OpenCode and their results are exact; files may have changed because of them. Do not repeat tool calls whose results are shown. Continue with the user message after this checkpoint."
+
+/**
+ * The text for the next agy turn when it resumes after `knownUsers` user
+ * messages. Returns undefined when nothing but new user messages follows (the
+ * plain resume path), `{ tooLarge: true }` when the missed history does not fit
+ * one agy message (the caller rebuilds the conversation losslessly instead).
+ */
+export async function catchUp(
+  prompt: LanguageModelV3Prompt,
+  knownUsers: number,
+  seen: ReadonlySet<string>,
+  sessionID: string,
+  maxInlineChars = DEFAULT_CHECKPOINT_INLINE_CHARS,
+): Promise<{ text: string; keys: string[] } | { tooLarge: true } | undefined> {
+  const messages = messageList(prompt).filter((message) => message.role !== "system")
+  // Position right after the last user message agy already received; user
+  // messages are counted exactly as promptUserTexts() counts them.
+  let start = knownUsers === 0 ? 0 : messages.length
+  let counted = 0
+  for (let i = 0; i < messages.length && knownUsers > 0; i++) {
+    if (messages[i].role !== "user") continue
+    if (!(await userMessageText(messages[i], sessionID))) continue
+    counted++
+    if (counted === knownUsers) {
+      start = i + 1
+      break
+    }
+  }
+  const missed = messages.slice(start)
+  let last = -1
+  const keys: string[] = []
+  missed.forEach((message, index) => {
+    if (message.role !== "assistant" && message.role !== "tool") return
+    const unseen = unseenKeys(message, seen)
+    if (unseen.length === 0) return
+    keys.push(...unseen)
+    last = index
+  })
+  if (last < 0) return undefined
+  const unique = [...new Set(keys)]
+
+  // History: the user messages agy has not received and the messages it has
+  // not seen, up to the last unseen one. agy's own replies are skipped.
+  const history = missed
+    .slice(0, last + 1)
+    .filter((message) => message.role === "user" || unseenKeys(message, seen).length > 0)
+  const serialized = serializeTurns(history as unknown as LanguageModelV3Prompt, sessionID)
+  const turns = serialized.last ? [...serialized.turns, serialized.last] : serialized.turns
+  const after: string[] = []
+  for (const message of missed.slice(last + 1)) {
+    if (message.role !== "user") continue
+    const text = await userMessageText(message, sessionID)
+    if (text) after.push(text)
+  }
+  const text = [
+    CATCH_UP_HEADER,
+    "",
+    ...turns,
+    "</conversation-checkpoint>",
+    "",
+    after.length > 0 ? after.join("\n\n") : "Continue from the end of the history.",
+  ].join("\n")
+  if (text.length > maxInlineChars) return { tooLarge: true }
+  return { text, keys: unique }
+}
+
 export function isPrefix(previous: readonly string[], next: readonly string[]): boolean {
   if (previous.length > next.length) return false
   return previous.every((value, index) => value === next[index])

@@ -11,6 +11,12 @@ export interface ConversationState {
   users: string[]
   /** Cumulative usage reported by the last result. */
   lastUsage?: AgyUsage
+  /**
+   * Keys of the assistant texts and tool calls agy has seen in this
+   * conversation (its own replies and turns caught up from other providers).
+   * Absent in state written before catch-up existed.
+   */
+  seen?: string[]
   /** The last turn ended at a tool boundary; resume with a fresh transcript. */
   interrupted?: boolean
   updatedAt: number

@@ -194,12 +194,16 @@ rl.on("line", (line) => {
     return bin
   }
 
+  // OpenCode's history holds the replies agy actually streamed.
+  const replies = new Map<string, string>()
+
   function makePrompt(userTexts: string[]) {
     const out: Array<{ role: "user" | "assistant"; content: Array<{ type: "text"; text: string }> }> = []
     for (let i = 0; i < userTexts.length; i++) {
       out.push({ role: "user", content: [{ type: "text", text: userTexts[i] }] })
       if (i < userTexts.length - 1) {
-        out.push({ role: "assistant", content: [{ type: "text", text: `reply-${i + 1}` }] })
+        const reply = replies.get(userTexts.slice(0, i + 1).join("|")) ?? `reply-${i + 1}`
+        out.push({ role: "assistant", content: [{ type: "text", text: reply }] })
       }
     }
     return out
@@ -251,6 +255,7 @@ rl.on("line", (line) => {
           if (ev.event === "step_update" && ev.step_update.text_delta) text += ev.step_update.text_delta
         },
       })
+      replies.set(users.join("|"), text)
       return { out, text }
     }
 
