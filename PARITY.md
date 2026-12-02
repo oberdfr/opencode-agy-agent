@@ -3,7 +3,10 @@
 The reference is OpenCode's built-in Claude Agent provider
 (`packages/core/src/plugin/provider/claude-agent/`). This plugin aims for the
 same OpenCode-visible behavior: system prompt contents, tool execution,
-permissions, step boundaries, session continuity, titles, and cleanup.
+permissions, step boundaries, session continuity, titles, and cleanup. Every
+OpenCode feature and every other plugin must work with agy exactly as with
+Claude Agent; the [compatibility matrix](#compatibility-matrix) lists each one
+with its evidence.
 
 ## Side-by-side
 
@@ -11,49 +14,98 @@ permissions, step boundaries, session continuity, titles, and cleanup.
 | --- | --- | --- | --- |
 | Registration | Provider, model catalog, integration with external login | Provider `agy-agent`, `agy models` catalog with effort variants, external login method | Yes |
 | Authentication | Existing `claude` login, no token handling | Existing `agy` login, no token handling | Yes |
-| Harness isolation | `settingSources: []`, `skills: []`, `tools: []`, hooks off, `strictMcpConfig` | Per-session custom agent with `excludeDefaultComponents: true`, `tools: []`: no Antigravity built-in tools, ambient skills, rules or subagents | Yes (verified: 0 Antigravity skills visible) |
-| System prompt | Claude Code preset + runtime note + OpenCode role + instruction sources (minus date/environment) | Runtime note + OpenCode base prompt + OpenCode role + the same instruction sources + OpenCode's environment source | Same structure; base text differs (see below) |
-| Skills | OpenCode `skill` tool, catalog from `event.system` | Same | Yes |
-| OpenCode tools | In-process MCP server `opencode`, normal (non-provider-executed) tool calls | MCP server `opencode` (stdio client → shared localhost gateway), normal tool calls | Yes |
-| Tool boundary | `readStep` returns `"tools"`; next request carries the result | `AgyProcess.readStep` returns `"tools"`; agy is parked; next request releases the MCP call | Yes |
-| Parallel tools | Pending map, all results next request | Gateway batches calls (15 ms), resolves all next request | Yes |
-| Long tool calls | `MCP_TOOL_TIMEOUT` cleared (subagents, permission prompts) | MCP entry `timeoutSeconds: 86400`, gateway timeout 24 h | Yes |
-| Permissions | OpenCode executes every tool | Same; `mcp(opencode/*)` allowed in agy; nothing else can run | Yes |
-| Plan mode | OpenCode Plan role + tool set | Same (no agy `--mode plan`) | Yes (verified: write refused) |
-| Process registry | Process-wide registry shared by plugin instances | Process-wide gateway; each instance stops only the sessions it owns | Yes |
-| Idle | 5 min; `idle()` on `session.execution.*` for parked turns | 5 min; same events arm the timer for parked turns | Yes |
-| Titles / compaction / generate | Utility call: request's system messages as system prompt, no tools | Throwaway agy process with an isolated, tool-less agent whose prompt is the request's system messages | Yes |
+| Harness isolation | `settingSources: []`, `skills: []`, `tools: []`, hooks off, `strictMcpConfig` | Per-session custom agent with `excludeDefaultComponents: true`: no Antigravity built-in tools, ambient skills, rules or subagents | Yes |
+| System prompt | Claude Code preset + runtime note + OpenCode role + instruction sources | Runtime note + OpenCode base prompt + OpenCode role + the same instruction sources + OpenCode's environment source | Same structure; base text differs (see below) |
+| OpenCode tools | In-process MCP server `opencode` | MCP server `opencode` (stdio client → shared localhost gateway) | Yes |
+| Tool boundary | `readStep` returns `"tools"`; next request carries the result | Same: agy is parked; next request releases the MCP call | Yes |
+| Tool error / cancel flags | `context` hook flags `toolError`/`toolAborted` | Same hook (`index.ts`), the gateway answers agy's call with them | Yes |
+| Long tool results | Claude sees them inline (up to OpenCode's own limits) | agy keeps an MCP result in context only up to ~10 KB; longer results are saved whole under the media directory and agy gets the start plus the path, which its scoped `read_file` pages through | Different form, same content reachable (see below) |
+| Continuity | Fingerprint every prompt group; continue / catch-up / changed (fork from the last matching message, or rebuild) | Same fingerprints and decisions (`sync.ts`); branch = restore an opaque conversation snapshot taken at a turn boundary; rebuild = the session's genesis snapshot or a new conversation | Yes (snapshot granularity differs, see below) |
+| Text a plugin adds to agy's reply | A change: Claude forks before it and replays the reply | Recognized as an annotation of agy's own reply (same tool calls, recorded text kept as prefix or suffix): agy keeps its conversation and gets the added text in a note | Same information in context; far cheaper (see below) |
+| Provider switch | `sync/catch-up`: missed turns in `<conversation-checkpoint>` | Same text, same conversation | Yes |
 | Retry | Disabled | Disabled | Yes |
-| Continuity | Claude session id + transcript checkpoints/forks | agy conversation id + user-message prefix; native `--conversation` across model/effort switches; opaque per-turn conversation-file snapshots for undo/edit/regenerate rewind (preserves prompt cache); spillover `prepareCheckpoint` fallback on fork/directory change | Rewind & model switch yes (cache hit); fork uses checkpoint fallback |
-| Provider switch (catch-up) | `sync/catch-up`: turns answered by another provider are sent once inside `<conversation-checkpoint>` before the new message, same Claude session | Same: state keeps keys of what agy has seen (its reply texts, its own tool-call ids, turns caught up before); unseen assistant/tool messages after the last user message agy received are sent once inside `<conversation-checkpoint>` in the same `--conversation`; over 48k chars the conversation is rebuilt losslessly via `prepareCheckpoint` | Yes (verified live: agy → DeepSeek with `read` → agy knew the file content and that reply; next agy turn no repeat) |
-| Accounts | One `claude` login | System `agy` login plus any number of added accounts; automatic switch on quota, same conversation | Beyond Claude Agent |
-| Quota in OpenChamber | Built-in Claude usage provider | `ext-agy` usage extension reading agy's own `/quota` for every account | Yes |
+| Titles / compaction / generate | Utility process with the request's system messages | Throwaway agy process with an isolated, tool-less agent | Yes |
+| Idle / cleanup | 5 min idle, `idle()` for parked turns, registry, `session.deleted` | Same, plus agent-file removal and a parked-turn reaper | Yes |
+| Accounts | One `claude` login | System `agy` login plus added accounts with quota failover | Beyond Claude Agent |
 | Reasoning text | Summarized thinking shown | agy only reports `thinking_tokens` | No (agy limitation) |
-| Cleanup | Registry, idle, `session.deleted`, reaper | Same, plus agent-file removal and a 30-min parked-turn reaper | Yes |
 
-## How the bridge works
+## Continuity engine (`src/sync.ts`)
 
-1. Each OpenCode session gets `~/.gemini/config/agents/opencode-agy-<session>-<hash>.md`
-   (`tools: []`, `excludeDefaultComponents: true`). Its body is the system
-   prompt. A prompt or tool change changes the hash and restarts the process.
-2. `~/.gemini/config/mcp_config.json` has one stable entry `opencode` running
-   `src/mcp-client.mjs` with an absolute `node` path, `forceAllToolsEager` and
-   `timeoutSeconds: 86400`. It holds no address or secret. Each agy process the
-   plugin starts gets `OPENCODE_AGY_GATEWAY/TOKEN/SESSION` in its environment;
-   other agy sessions see the server with no tools.
-3. The client forwards `tools/list` / `tools/call` to a localhost gateway
-   (random port, random bearer token). The gateway is **one per server process**
-   (`globalThis`), shared by every location's plugin instance and kept across
-   hot reloads. A per-instance gateway was closed under running agy processes
-   when an instance was disposed, leaving agy with no tools.
-4. A call emits a normal OpenCode tool call, ends the step with `tool-calls`,
-   and parks agy. OpenCode runs the tool with its own permission prompts; the
-   next request releases the waiting MCP call and agy continues the same turn.
-5. The prompt explains `call_mcp_tool` and carries the complete tool catalog
-   (full descriptions and JSON schemas, never shortened). For a custom agent,
-   agy 1.5.x exposes MCP tools only through `call_mcp_tool` and lists none of
-   them; see "Native tool definitions" below. If a future agy also declares
-   them as `mcp_opencode_<tool>`, both routes reach the gateway.
+The record of a session is the list of fingerprints of every prompt group agy
+has in its conversation (a submitted user input, an assistant message, a tool
+message with the media OpenCode split from it), exactly as Claude Agent's
+`sync/fingerprint.ts` computes them (reasoning and provider options do not
+count). agy's own reply is recorded as the assistant message OpenCode stores
+for it (streamed text, then the tool calls the gateway emitted); verified live:
+without annotations every following turn is a plain `continue`.
+
+On each request, `decide()` (Claude Agent's `sync/decide.ts`):
+
+- **continue**: all recorded groups match, only user messages follow → send them;
+- **catch-up**: other groups follow (another provider's turns, an aborted tool
+  result) → `<conversation-checkpoint>` with them, then the user messages, same
+  conversation;
+- **annotation**: a recorded agy reply differs only by text added before or
+  after it (DCP's `@N@` message ids, a nudge), with the same tool calls →
+  treated as matching; agy gets `<opencode-annotations>` with the added text at
+  the start of the next message, keeping its conversation, process and cache;
+- **changed**: a recorded group was rewritten (DCP prune or compress, an edited
+  or undone message, a removed nudge) → branch from the last checkpoint whose
+  groups all still match and that is not between a tool call and its result:
+  stop agy, put that checkpoint's conversation snapshot back, resume
+  `--conversation` with everything after it (plus any annotation the snapshot
+  predates);
+- **fresh**: nothing matches (compaction, a fork, another directory) → the
+  whole prompt into an empty conversation. A session that already had a
+  conversation restarts from its **genesis snapshot** (an empty conversation
+  opened once), so the conversation id and its prompt cache stay.
+
+Delivery: up to 16k characters of unseen history ride inline with the user
+message. More is sent first as history turns of at most ~46k characters (agy
+truncates one message past ~24k tokens), each answered `OK` with tools
+disabled; the boundary each completes gets a snapshot, so a later change does
+not resend it. Beyond 8 such turns the oldest part is saved to a transcript
+file the first part points at.
+
+Snapshots are opaque copies of `conversations/<id>.*` (never parsed), keyed by
+the fingerprints up to their boundary, and only those the record references are
+kept (max 20 per session, plus the genesis).
+
+## Compatibility matrix
+
+Evidence key: **live** = run against the real agy 1.5.20 through a disposable
+`opencode serve` (OpenCode 2.4.3) with every installed plugin loaded;
+**test** = Bun test; **n/a** = the feature does not involve the provider.
+
+| Feature / plugin | Status | Evidence |
+| --- | --- | --- |
+| OpenCode tools (`read`, `write`, `edit`, `shell`, `glob`, `grep`, `webfetch`, `websearch`) | Works | live: `read`, `shell` (PERM_OK), `todowrite`, `skill`, `subagent`, `question`, `execute`, `compress` all executed by OpenCode (`executed: false`) |
+| Long tool results | **Fixed** | live: a 28 KB `read` result was invisible to agy before ("NOT SEEN"); agy inlines MCP results only up to ~10 KB (10,087 B kept, 11,011 B spilled to its own brain dir, which the read_file scope cannot reach). Now saved under the media dir; agy answered line 450 of the file correctly |
+| Permission prompts (ask / approve / reject) | Works / **fixed** | live: `shell` ask → approved once → `PERM_OK`; second call rejected → next turn agy says the command did not run. The tool-error/abort flags were never set before (no `context` hook); now set like Claude Agent's |
+| `question` tool | Works | live: form answered `BLUE` through the API → agy replied `BLUE` |
+| Todos (`todowrite`) | Works | live: two todos created |
+| Skills (`skill`) | Works | live: `graphify` loaded, reply `graphify|2` |
+| Subagents (`subagent`, background) | Works | live: child session on agy, background result woke the parent, agy replied `KIWI` |
+| Code mode `execute` + MCP servers (rea, playwright, browse) | Works | live: `execute` called the `browse` MCP status tool ("no browser connected") |
+| Compaction | Works | live: after `/compact`, fresh conversation from the summary (genesis), recalled `A=7` |
+| Titles | Works | live: "Remember the fruit MANGO" |
+| DCP message-id markers on agy's replies | **Fixed** | live: `@N@` added to agy's last reply each turn → `continue` + annotation note, same conversation, cached ~10–12k tokens per turn. Before: tolerated by a regex and never shown to agy |
+| DCP compress | **Fixed** | live: compress tool ran; the rewritten prompt rebuilt agy's conversation; agy's context 19,711 → 12,896 tokens |
+| DCP prune (`/dcp sweep`, dedup inside compress) | **Fixed** | live: `/dcp sweep 2` → branch/rebuild; agy's context 25,885 → 12,954 tokens; agy then answered "PRUNED" for the pruned output |
+| DCP nudges | Works | a nudge added to agy's reply is an annotation; added to other messages or removed later it is a change (unit tests on both paths) |
+| Undo / revert | Works | live: undo of the second turn → snapshot restore, agy answered `A=7,B=NONE` |
+| Edit / regenerate | Works | test: edited user message branches from the snapshot before it |
+| Provider switch round trip | Works | live: agy → opencode/seaglass-alpha-free (`read notes.txt`) → agy: `catch-up` in the same conversation, reply `MANGO|hello agy live test` |
+| Model / effort switch | Works | live (effort low → medium) and test: same `--conversation`, new process |
+| Fork | Works (rebuild) | live: fork answered `MANGO` from a fresh conversation with the whole history |
+| Abort / cancel | Works | live: interrupt mid-answer → next turn `continue` (agy owns its partial reply), reply `RESUMED` |
+| Image / file attachments | Works | live: attached PNG → "Red" |
+| Token usage (context-inspector, live-tps) | Works | live: per-response `tokens.input` / `cache.read` on every assistant message; agy's `result.usage` is cumulative per process, the plugin reports per-response step usage |
+| Retries | Works | OpenCode's retry hook disabled, as for Claude Agent |
+| Quota failover (multi-account) | Works / **fixed** | test: quota error moves the turn to the next account in the same conversation. live: injected quota error is classified, the account marked until the reset, and with no other distinct account the error surfaces as `provider.rate-limit` after one attempt (before the fix the turn was rebuilt and failed again). This machine has one distinct Google account (the added one is the same login), so a two-account live switch was not possible |
+| Quota extension (`ext-agy`), opencode-quota | Works | unchanged code paths (`/quota` parsing tests) |
+| opencode-remote-ssh, opencode-models-discovery, opencode-context, opencode-cmd-provider | n/a | loaded in the live server with the plugin; they do not touch the provider's prompt or tools |
+| OpenChamber tools (`openchamber_render`, `_image`, `_secret`) | Works | ordinary OpenCode tools: same gateway path as the tools above (not loaded in the disposable server, which runs without OpenChamber's managed plugins) |
 
 ## Remaining differences
 
@@ -61,66 +113,38 @@ permissions, step boundaries, session continuity, titles, and cleanup.
    off its skills and settings. agy cannot do both: its native prompt is only
    available together with ambient skills, rules and plugin MCP servers. Isolation
    matches Claude's behavior more closely, so OpenCode's own base prompt is used
-   in its place. `nativePrompt: true` restores Antigravity's prompt (and its
-   ambient skills).
-2. **Native tool definitions.** Claude sends tools as native definitions. In
-   agy 1.5.20 that is possible only without isolation. Measured with
-   `agy acp --stdio` and a session MCP server:
-   - default agent (no `--agent`): all tools declared natively as
-     `mcp_<server>_<tool>`, `call_mcp_tool` absent; but Antigravity's own
-     `read_file`, `write_file`, `edit_file`, `run_command`, `search_web`,
-     subagent and swarm tools are declared too and run outside OpenCode;
-   - any custom agent (with or without `excludeDefaultComponents`, with
-     `mcpServers: [{name, eager: true, enabledTools: [...]}]`, on the first
-     or a later turn): MCP tools only through `call_mcp_tool`, none listed;
-   - `session/new` with `disableBuiltInTools` (top level or under
-     `_meta.antigravity`): ignored; `permissions.deny` rules (`command(*)`,
-     ...) in the settings file: ignored by `agy acp`; answering `deny` to an
-     ACP permission request ends the whole turn.
-   So isolation keeps the `call_mcp_tool` route and the prompt carries the
-   complete catalog. It is content-addressed and stable between turns, so it
-   is served from agy's prompt cache after the first turn.
-3. **Reasoning text.** Not exposed by agy.
-4. **Rewind, model switch, and fork.** agy's `/rewind` is an interactive TUI
-   picker and `/fork` is disabled in print mode. However:
-   - **Model & effort switches** resume the same `--conversation <id>` natively
-     (verified across effort levels and even Gemini ↔ Claude) with no replay.
-   - **Undo, edit, regenerate, and post-abort retry** restore an opaque per-turn
-     snapshot of `conversations/<id>.*` (excluding `-shm`, without reading or
-     modifying SQLite/protobuf internals) for the longest matching strict
-     user-message prefix, then resume `--conversation <id>` with only the new
-     or edited message — verified to keep ~85%+ prompt cache hit on rewind.
-   - **Cross-session fork / directory change / unknown agy storage layout**
-     gracefully falls back to `prepareCheckpoint()` (keeping recent turns,
-     compaction summary, and the new message inline under agy's ~24k-token
-     `<USER_REQUEST>` truncation limit, with the complete lossless transcript
-     saved to disk).
-5. **Harness tools.** `call_mcp_tool`, `list_resources`, `read_resource` and
-   `manage_task` remain; they are not work tools and their steps are hidden.
-6. **Usage.** Approximated from per-response step usage and the turn result.
-7. **Hot reload of an old version.** A server that loaded a version before the
-   shared gateway keeps its broken per-instance gateway until restarted.
+   in its place. `nativePrompt: true` restores Antigravity's prompt.
+2. **Native tool definitions.** In agy 1.5.20 a custom agent sees MCP tools only
+   through `call_mcp_tool` (measured with `agy acp --stdio` and a session MCP
+   server: the default agent declares them natively but also Antigravity's own
+   file, shell, web and subagent tools, which run outside OpenCode;
+   `disableBuiltInTools` and `permissions.deny` are ignored by `agy acp`;
+   answering `deny` to an ACP permission request ends the whole turn). So the
+   plugin keeps print mode with an isolated agent, and the prompt carries the
+   complete tool catalog (content-addressed, served from the prompt cache).
+   These measurements are from agy 1.5.20, the installed version; ACP was not
+   re-measured in this revision.
+3. **Long tool results.** agy shows the first ~6 KB and the saved file's path
+   instead of the whole result; the model pages through the rest with
+   `read_file` when it needs it.
+4. **Branch granularity.** Claude forks at any message. agy has no fork, so a
+   branch restores a snapshot taken when agy was idle: at the end of a turn, at
+   a delivered history part, or the genesis. A change inside the latest turn
+   replays that turn as a checkpoint. A change on a group agy produced but
+   annotated (not rewritten) costs only a note.
+5. **Annotations.** Claude sees the added text inline in its earlier reply;
+   agy sees its reply unchanged plus a note with the added text. The model gets
+   the same information (for example the `@N@` id DCP's `compress` needs).
+6. **Reasoning text.** Not exposed by agy.
+7. **Usage.** Approximated from per-response step usage and the turn result.
 
 ## Verification
 
-- `tsc --noEmit` clean; 26 Bun tests pass, 40 runs in a row (agent files,
-  prompt structure, full tool catalog, full history replay, `/quota`
-  parsing, quota-switch end to end with a stand-in `agy`, account HOME
-  links, utility prompt, tool-result conversion, gateway HTTP round trip,
-  shared gateway, `mcp_config.json` migration and foreign-entry refusal).
-- Live: `opencode run --standalone` → OpenCode `shell` ran `echo LIVE_42`.
-- Live: `ext-agy` registered in OpenChamber; `/api/quota/ext-agy` returned
-  the four windows from `agy -p /quota`.
-- Live: a conversation created under the real HOME was loaded and recalled
-  under a different HOME that links the shared conversations directory.
-- Live: a new-account sign-in starts agy's own Google sign-in with a
-  `localhost` loopback redirect; cancelling removes the account HOME.
-- Live, isolated mode:
-  - `shell` executed by OpenCode (`providerExecuted: false`), step `tool-calls`,
-    exact file content returned.
-  - `HAS_AGY_SKILLS=no`; `skill` loaded `graphify`, followed by `read`.
-  - Input tokens ~14.8k vs ~29.5k before isolation.
-  - Plan agent refused to write; no file created.
-  - Title generated through the isolated utility agent ("Test file").
-  - Long-lived `opencode serve`: bridge works before and after a plugin hot
-    reload; on shutdown no agy processes remain.
+- `npx tsc --noEmit` clean; `bun test`: 61 tests (fingerprints, decide,
+  annotations, branch points, snapshot `missing` notes, history packing, the
+  runner with a stateful stand-in agy for fresh / continue / catch-up /
+  annotation / edit / prune / compaction / genesis / history parts / model
+  switch, quota failover, gateway, long-result staging).
+- Live runs: see the compatibility matrix; debug traces (`AGY_AGENT_DEBUG=1`)
+  print each request's decision (`[agy-agent] sync {"kind": ..., "mismatch":
+  ..., "restore": ...}`).

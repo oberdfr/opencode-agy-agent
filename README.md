@@ -80,7 +80,8 @@ gemini-4-hydrogen#xhigh
 - **First turn:** a few seconds once the account is signed in. The plugin runs agy with an isolated `.gemini/config`, so personal Antigravity plugins and external MCP servers do not delay every cold start (measured on agy 1.5.20: first step ~2 s, total ~6 s, versus ~25 s with the full personal config). `nativePrompt: true` goes back to the full config and its slower starts.
 - **Later turns:** the plugin keeps one `agy` process per OpenCode session. Turns reuse it, so they are much faster. After 5 idle minutes the process is stopped (a turn waiting on a tool gets its idle timer once OpenCode stops running the session); the next turn resumes the saved agy conversation.
 - **New chat:** each OpenCode session gets its own agy conversation and its own custom-agent file.
-- **Edited / undone history:** if the OpenCode history no longer extends what agy has seen, the plugin starts a fresh agy conversation and seeds it with a bounded checkpoint of the transcript.
+- **Changed history:** every prompt group (user turn, assistant message, tool result) is fingerprinted, as in Claude Agent. When the history still extends what agy has, the same agy conversation continues; turns another provider answered are caught up in a `<conversation-checkpoint>`. When a plugin or the user rewrote earlier history (DCP prune or compress, an edit, an undo), agy branches from an opaque snapshot of its conversation taken at the last unchanged boundary and receives the rest; with no such snapshot the whole prompt goes into an empty conversation (the session's genesis snapshot, so the prompt cache stays). Text a plugin only adds to one of agy's own replies (DCP's `@N@` message ids) is delivered as a short note instead.
+- **Long tool results:** agy keeps a tool result in context only up to about 10 KB. Longer OpenCode results are saved whole under the media directory; agy gets their beginning and the path and pages through the rest with its scoped `read_file`.
 - **Titles:** OpenCode's title agent runs through the normal model path. A title costs one agy process, exactly as it costs one Claude process in the built-in provider.
 - **Compaction / transient generation:** one-shot `agy` runs, so they never pollute the chat conversation.
 - **Interrupt:** stops the agy process. The next turn resumes the saved conversation, including the partial turn.
@@ -124,6 +125,8 @@ The tool gateway is a localhost listener with a random token, **one per OpenCode
 | `~/.local/share/opencode-agy-agent/config/agents/opencode-agy-*.md` | Per-session custom agent (system prompt and tool catalog); short-lived `opencode-agy-util-*` agents for titles/compaction. Mode `0600`, marker inside the file. | Removed on `session.deleted`/session end; stale marked files older than 24h are removed on startup. |
 | `~/.local/share/opencode-agy-agent/accounts.json`, `quota.json` | Added accounts (id, email) and the last quota reading per account. No secrets. | `agy-accounts remove <id>`. |
 | `~/.local/share/opencode-agy-agent/accounts/<id>/home` | HOME of an added account; agy keeps that account's sign-in here. Links conversations, brain and settings to the shared Antigravity data and `.gemini/config` to the isolated config above. | Removed with the account. |
+| `~/.local/share/opencode-agy-agent/snapshots/<session>/<conversation>/<key>/` | Opaque copies of agy's `conversations/<id>.*` files at turn boundaries (branch points). Never parsed. | Only the ones the session's record still references are kept (max 20 plus the genesis); removed with the session; 30-day prune. |
+| `/tmp/opencode/agy-agent/<session>/` (`AGY_AGENT_MEDIA_DIR`) | Attached images/files, long tool results (`tool-<id>.txt`) and saved transcripts that agy's scoped `read_file` may open. | Temporary directory. |
 
 With `nativePrompt: true` the plugin uses the user's real `~/.gemini/config` instead (and with it the personal plugins and external MCP servers, which slows cold starts). The same two rows then move under `~/.gemini/config/`.
 
@@ -211,7 +214,7 @@ Environment overrides: `AGY_BIN`, `AGY_AGENT_NODE`, `AGY_AGENT_IDLE_MINUTES`, `A
 4. Each OpenCode session gets one long-lived `agy --input-format stream-json --output-format stream-json` process. A turn is written as one user event; `init`, `step_update`, and `result` NDJSON events are parsed.
 5. Text deltas become normal AI SDK text parts. Tool steps from the harness are hidden; real OpenCode tool calls come from the MCP gateway with normal tool parts.
 6. A tool call parks the turn (`readStep` returns `"tools"`). The next model request resolves the pending MCP calls from the tool results in the prompt and continues the same agy process.
-7. The OpenCode session ↔ agy conversation mapping, the user-message prefix, and the last usage are stored in plugin storage. Prefix matching decides whether to continue the same conversation or start a fresh one with a checkpoint.
+7. The OpenCode session ↔ agy conversation mapping, the fingerprints of every prompt group agy has (with the snapshots that can restore it at a boundary) and the last usage are stored in plugin storage. `src/sync.ts` decides continue / catch-up / changed / fresh exactly like Claude Agent's `sync/decide.ts`; see [PARITY.md](./PARITY.md#continuity-engine-srcsyncts).
 8. On `session.deleted`, the agy process is stopped, the session agent file is removed, and the mapping is deleted. A reaper backs up missed events and stops turns parked on a missing tool result after 30 minutes.
 
 No HTTP proxy is created. The gateway carries only local tool calls between the plugin and its own agy processes; model inference stays in `agy`.
@@ -229,11 +232,12 @@ See [`PARITY.md`](./PARITY.md) for the full comparison. Short version:
 | OpenCode permission prompts | yes | yes |
 | Skills (full body loaded on demand) | yes | yes |
 | Plan agent restrictions | yes | yes |
-| Session continuity | yes | yes |
+| Session continuity (fingerprints, catch-up, branch on changed history) | yes | yes; branches restore conversation snapshots |
+| Context plugins (DCP prune / compress / markers) | yes | yes; pruned or compressed context leaves agy's conversation, markers arrive as notes |
 | Tool-call step boundaries | yes | yes |
 | Titles / compaction | model calls | model calls; compaction is one-shot |
 | Reasoning text | yes | no — `agy` reports reasoning tokens only |
-| Native transcript fork | yes | no agy fork API; checkpoint fallback |
+| Native transcript fork | yes | no agy fork API; snapshot branch, or rebuild from the prompt |
 | Usage / context / cost | yes | usage yes; cost shown as 0 (plan-covered) |
 | Web search | provider | OpenCode's `websearch` tool through the bridge |
 | Proxy / API impersonation | no | no |
@@ -260,7 +264,7 @@ See [`PARITY.md`](./PARITY.md) for the full comparison. Short version:
 cd ~/.config/opencode/opencode-agy-agent
 npm install
 npm run typecheck
-npm test          # 46 tests across unit, accounts, gateway and snapshots
+npm test          # 61 tests: sync engine, runner continuity, accounts, gateway, snapshots
 ```
 
 Live smoke test:
