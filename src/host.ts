@@ -189,7 +189,7 @@ function toolAccess(
 ): string {
   const mediaNote = mediaDir
     ? [
-        `For attached images or media staged under \`${mediaDir}\` (shown as \`[Attached image: ...]\` or \`[Attached file: ...]\`), call \`read_file\` directly on that path to inspect the visual content; \`read_file\` is restricted to staged media and cannot read workspace or system files (always use OpenCode's \`read\` tool via \`call_mcp_tool\` for everything else).`,
+        `For attached images or media staged under \`${mediaDir}\` (shown as \`[Attached image: ...]\` or \`[Attached file: ...]\`), call \`read_file\` directly on that path to inspect the visual content. Long OpenCode tool results are saved there too (the result says so and gives the path): page through them with \`read_file\`. \`read_file\` is restricted to that directory and cannot read workspace or system files (always use OpenCode's \`read\` tool via \`call_mcp_tool\` for everything else).`,
       ]
     : []
   return [

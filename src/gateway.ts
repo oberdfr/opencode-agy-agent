@@ -20,7 +20,7 @@ import type {
 import { randomBytes } from "node:crypto"
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import { MCP_SERVER } from "./host.js"
-import { stageMediaSync } from "./prompt.js"
+import { stageMediaSync, stageTextSync } from "./prompt.js"
 
 export interface ToolCall {
   id: string
@@ -160,6 +160,44 @@ export function convertToolResult(output: LanguageModelV3ToolResultOutput, sessi
     output.type === "error-json" ||
     output.type === "execution-denied"
   return { content, isError }
+}
+
+/**
+ * agy keeps an MCP tool result in the model's context only up to about 10 KB
+ * (measured on agy 1.5.20: 10,087 bytes inline, 11,011 bytes not). A longer
+ * one is written to agy's own brain directory and the model only gets its
+ * path, which the plugin's read_file scope does not reach (deny rules win over
+ * a narrower allow). A long result is therefore saved, complete and exact, in
+ * the session's media directory, where agy's read_file may page through it,
+ * and agy gets its beginning plus that path.
+ */
+export const INLINE_RESULT_BYTES = 9_000
+const HEAD_BYTES = 6_000
+
+function cutUtf8(text: string, bytes: number): string {
+  let cut = text.slice(0, bytes)
+  while (Buffer.byteLength(cut, "utf8") > bytes) cut = cut.slice(0, Math.floor(cut.length * 0.9))
+  const newline = cut.lastIndexOf("\n")
+  return newline > bytes / 2 ? cut.slice(0, newline) : cut
+}
+
+export function boundToolResult(result: ToolResult, sessionID: string, callID: string): ToolResult {
+  const texts = result.content.filter((item): item is { type: "text"; text: string } => item.type === "text")
+  const full = texts.map((item) => item.text).join("\n")
+  const bytes = Buffer.byteLength(full, "utf8")
+  if (bytes <= INLINE_RESULT_BYTES) return result
+  const path = stageTextSync(sessionID, `tool-${callID}.txt`, full)
+  if (!path) return result
+  const lines = full.split("\n").length
+  const head = cutUtf8(full, HEAD_BYTES)
+  const note =
+    `[Tool result continues: ${lines.toLocaleString("en-US")} lines, ${bytes.toLocaleString("en-US")} bytes in total; ` +
+    `only the beginning is shown above. The complete, exact result is saved at ${path}. ` +
+    `Read it with read_file (page with StartLine/EndLine) whenever you need the rest.]`
+  return {
+    ...result,
+    content: [{ type: "text", text: `${head}\n\n${note}` }, ...result.content.filter((item) => item.type !== "text")],
+  }
 }
 
 function flags(part: LanguageModelV3ToolResultPart): { toolError: boolean; toolAborted: boolean } {
@@ -407,7 +445,7 @@ export class AgyToolGateway {
         const target = matched[matched.length - 1].result
         for (const line of trailingMedia) target.content.push({ type: "text", text: line })
       }
-      for (const entry of matched) entry.call.resolve(entry.result)
+      for (const entry of matched) entry.call.resolve(boundToolResult(entry.result, sessionID, entry.call.id))
     }
     return { resolved: matched.length, aborted, ids: matched.map((entry) => entry.call.id) }
   }

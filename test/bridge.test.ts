@@ -457,3 +457,32 @@ describe("mcp_config.json entry", () => {
     expect(JSON.parse(await readFile(config, "utf8")).mcpServers[MCP_SERVER].command).toBe("other")
   })
 })
+
+describe("long tool results", () => {
+  test("a result over agy's inline limit is saved whole under mediaRoot and agy gets its start and the path", async () => {
+    const { boundToolResult, INLINE_RESULT_BYTES } = await import("../src/gateway.ts")
+    const { mkdtemp, readFile, rm } = await import("node:fs/promises")
+    const { tmpdir } = await import("node:os")
+    const { join } = await import("node:path")
+    const root = await mkdtemp(join(tmpdir(), "agy-bound-"))
+    const saved = process.env.AGY_AGENT_MEDIA_DIR
+    process.env.AGY_AGENT_MEDIA_DIR = root
+    try {
+      const small = { content: [{ type: "text" as const, text: "short" }], isError: false }
+      expect(boundToolResult(small, "ses_b", "call1")).toBe(small)
+      const full = Array.from({ length: 2000 }, (_, i) => `line ${i}`).join("\n")
+      const bounded = boundToolResult({ content: [{ type: "text", text: full }], isError: false }, "ses_b", "call2")
+      const shown = (bounded.content[0] as { text: string }).text
+      expect(Buffer.byteLength(shown)).toBeLessThan(INLINE_RESULT_BYTES)
+      expect(shown.startsWith("line 0\nline 1\n")).toBe(true)
+      const path = /saved at (\S+)\./.exec(shown)?.[1]
+      expect(path?.startsWith(root)).toBe(true)
+      expect(await readFile(path!, "utf8")).toBe(full)
+    } finally {
+      if (saved === undefined) delete process.env.AGY_AGENT_MEDIA_DIR
+      else process.env.AGY_AGENT_MEDIA_DIR = saved
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+

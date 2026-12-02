@@ -116,6 +116,21 @@ export function stageMediaSync(input: {
   }
 }
 
+/** Write a text file into the session's media directory (readable by agy's scoped read_file). */
+export function stageTextSync(sessionID: string, name: string, text: string): string | undefined {
+  const safeSession = sessionID.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80)
+  const safeName = name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "text.txt"
+  const dir = join(mediaRoot(), safeSession)
+  const path = join(dir, safeName)
+  try {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(path, text, "utf8")
+    return path
+  } catch {
+    return undefined
+  }
+}
+
 function attribute(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;")
 }
