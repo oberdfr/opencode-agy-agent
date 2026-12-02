@@ -22,6 +22,8 @@ import {
   managedConfigDir,
   markExhausted,
   markUnavailable,
+  prepareHome,
+  prepareSystemHome,
   refreshQuotas,
   setActiveAccount,
   setSelectedAccount,
@@ -227,7 +229,9 @@ function launchConfig(
   settings?: Record<string, unknown>
   conversation?: string
   env?: Record<string, string>
+  stripAmbientAuth?: boolean
 } {
+  const account = accountLaunchEnv(settings, accountID)
   const permissions = mergePermissions(settings.permissions, bridge, request.directory)
   const agySettings: Record<string, unknown> = { ...(settings.agySettings ?? {}) }
   if (permissions) agySettings.permissions = permissions
@@ -241,11 +245,38 @@ function launchConfig(
     agent: agentName ?? (bridge ? undefined : settings.agent),
     settings: Object.keys(agySettings).length > 0 ? agySettings : undefined,
     conversation: conversationID,
-    env: launchEnv(
-      bridge && request.sessionID ? gateway.env(request.sessionID) : undefined,
-      accountEnv(accountID),
-    ),
+    env: launchEnv(bridge && request.sessionID ? gateway.env(request.sessionID) : undefined, account.env),
+    ...(account.stripAmbientAuth === undefined ? {} : { stripAmbientAuth: account.stripAmbientAuth }),
   }
+}
+
+/**
+ * Account environment for a turn. agy must read the same `.gemini/config` the
+ * disposable agent file was written to (`agentFileDir`): added accounts link
+ * it from their own HOME, and the system sign-in runs under the lightweight
+ * `systemHome()` wrapper that links it too. Without the wrapper the system
+ * sign-in reads the real `~/.gemini/config`, never sees the agent file and
+ * agy exits with `unknown agent`. The wrapper keeps the real keyring (D-Bus
+ * untouched) and the real `antigravity-cli` data, so sign-in and saved
+ * conversations are unchanged; ambient API keys are kept as the user set them.
+ */
+function accountLaunchEnv(
+  settings: AgySettings,
+  accountID: string,
+): { env: Record<string, string>; stripAmbientAuth?: boolean } {
+  if (accountID === SYSTEM_ACCOUNT && agentFileDir(settings) !== undefined) {
+    return { env: accountEnv(SYSTEM_ACCOUNT, { isolatedConfig: true }), stripAmbientAuth: false }
+  }
+  return { env: accountEnv(accountID) }
+}
+
+/** Create or repair the HOME a launch for `accountID` points agy at. */
+async function prepareLaunchHome(settings: AgySettings, accountID: string): Promise<void> {
+  if (accountID === SYSTEM_ACCOUNT) {
+    if (agentFileDir(settings) !== undefined) await prepareSystemHome()
+    return
+  }
+  await prepareHome(accountID, { shareRealConfig: settings.nativePrompt })
 }
 
 function launchEnv(...parts: Array<Record<string, string> | undefined>): Record<string, string> | undefined {
@@ -492,6 +523,7 @@ export class AgyRunner {
     }
 
     accountID ??= await this.account(request.model, previousAccount, settings.binary)
+    await prepareLaunchHome(settings, accountID).catch(() => {})
     const launch = launchConfig(settings, request, conversationID, agent?.name, this.gateway, true, accountID)
     if (process.env.AGY_AGENT_DEBUG) {
       console.error("[agy-agent] run", JSON.stringify({
@@ -844,6 +876,7 @@ export class AgyRunner {
     }
     if (!text.trim()) throw new Error("There is no text to send to Antigravity CLI.")
 
+    await prepareLaunchHome(settings, accountID).catch(() => {})
     const launch = launchConfig(settings, request, conversationID, undefined, this.gateway, false, accountID)
     const key = configKey(launch)
     if (entry) {
@@ -953,6 +986,7 @@ export class AgyRunner {
       const tried: string[] = []
       let accountID = await this.account(request.model, undefined, settings.binary)
       for (;;) {
+        await prepareLaunchHome(settings, accountID).catch(() => {})
         const launch = launchConfig(settings, request, undefined, agent?.name, this.gateway, false, accountID)
         const { result, conversationID, stepUsage } = await runAgyOnce(launch, text, {
           signal: request.signal,

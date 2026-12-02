@@ -20,6 +20,16 @@ if (args[0] === "-p" && args[1] === "/quota") {
   process.stdout.write("Claude and GPT models\\tFive Hour Limit Remaining\\t100%\\t2099-01-01T00:00:00Z\\n")
   process.exit(0)
 }
+// Like agy: --agent must name a file in the config this HOME reads.
+const agentAt = args.indexOf("--agent")
+if (agentAt >= 0) {
+  const name = args[agentAt + 1]
+  if (!fs.existsSync(require("node:path").join(process.env.HOME, ".gemini", "config", "agents", name + ".md"))) {
+    log({ kind: "unknown-agent", agent: name })
+    process.stderr.write('error: unknown agent "' + name + '" (available: firestore-rules-author)\\n')
+    process.exit(1)
+  }
+}
 const index = args.indexOf("--conversation")
 const conversation = index >= 0 ? args[index + 1] : "conv-1"
 let buffer = ""
@@ -35,7 +45,7 @@ process.stdin.on("data", (chunk) => {
     log({ kind: "turn", conversation, text })
     const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n")
     out({ event: "init", conversation_id: conversation })
-    if (!added) {
+    if (!added && !args.includes("claude-system-ok")) {
       out({ event: "result", result: { conversation_id: conversation, status: "ERROR", error: "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h26m1s.", usage: { input_tokens: 5 } } })
     } else {
       out({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "hello from added" } })
@@ -267,6 +277,36 @@ describe("multiple accounts", () => {
     expect(typeof until).toBe("number")
     expect(until - Date.now()).toBeLessThanOrEqual(2 * 60_000 + 1_000)
     expect(until - Date.now()).toBeGreaterThan(0)
+  })
+
+  test("the system sign-in reads the agent file the plugin wrote (no 'unknown agent')", async () => {
+    const registry = join(root, "data", "accounts.json")
+    const original = await readFile(registry, "utf8")
+    await writeFile(registry, JSON.stringify({ ...JSON.parse(original), useSystem: true }))
+    await writeFile(join(root, "data", "quota.json"), JSON.stringify({ selected: "system", accounts: {} }))
+    const before = (await entries()).length
+    const { runner, gateway } = await makeRunner("system")
+    const events: string[] = []
+    try {
+      const output = await runner.run({ ...request("ses_system", events), model: "claude-system-ok" } as never)
+      const log = (await entries()).slice(before)
+      expect(log.filter((entry) => entry.kind === "unknown-agent")).toEqual([])
+      expect(output.result?.status).toBe("SUCCESS")
+      const turns = log.filter((entry) => entry.kind === "turn")
+      expect(turns.map((entry) => entry.who)).toEqual(["system"])
+      // The lightweight wrapper: real keyring, isolated config.
+      expect(turns[0].home).toBe(join(root, "data", "system-home"))
+    } finally {
+      await runner.stopAll()
+      await gateway.close?.()
+      await writeFile(registry, original)
+    }
+  })
+
+  test("an unrecognized agy failure shows agy's own reason", async () => {
+    const { classifyAgyFailure } = await import("../src/agy.ts")
+    const failure = classifyAgyFailure('error: unknown agent "x" (available: y)')
+    expect(failure.message).toBe('Antigravity CLI failed to run: unknown agent "x" (available: y)')
   })
 
   test("the account selected in OpenCode is used, not the system sign-in", async () => {

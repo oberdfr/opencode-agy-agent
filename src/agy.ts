@@ -281,7 +281,17 @@ export function classifyAgyFailure(message: string): AgyError {
   if (/permission denied|permission check failed/.test(text)) {
     return new AgyError("agy.permission", "Antigravity CLI denied a tool call.", message)
   }
-  return new AgyError("agy.failure", "Antigravity CLI failed to run.", message)
+  // Unrecognized failures carry agy's own words: a bare "failed to run" leaves
+  // the user (and us) nothing to act on.
+  const reason = message
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*error:\s*/i, "").trim())
+    .find(Boolean)
+  return new AgyError(
+    "agy.failure",
+    reason ? `Antigravity CLI failed to run: ${reason.slice(0, 300)}` : "Antigravity CLI failed to run.",
+    message,
+  )
 }
 
 interface Turn {
