@@ -4,6 +4,8 @@ Use Google Antigravity's `agy` CLI as a first-class model provider in OpenCode v
 
 This plugin **spawns the real `agy` binary** and relays its `stream-json` output. It does not proxy, wrap, or impersonate Antigravity's HTTP API, does not read or rewrite OAuth tokens, and does not need an API key. Inference, login, and plan access stay inside the user's Antigravity CLI.
 
+> **Terms of service.** Section 6 of the [Antigravity terms](https://antigravity.google/terms/) (updated 1 December 2026) forbids using Antigravity credentials such as OAuth tokens directly in third-party software and repurposing Antigravity as a raw model proxy for another agent loop. It explicitly permits *"running the unmodified Antigravity harness through its supported interfaces—such as wrapping it with a third-party UI (e.g., via agent client protocol), calling it as a tool or subagent from another harness, using the Antigravity CLI in headless mode"*. This plugin takes the permitted route: `agy` itself authenticates, runs the agent loop, and talks to Google; OpenCode only speaks to `agy`. No token is read and no model HTTP request is made. Rotating several of your own accounts to keep working when one reaches its quota is still your entitlement's grey area: use accounts you can afford to lose.
+
 ```
 OpenCode / OpenChamber
         │  model request (prompt, tools, agent role, instructions)
