@@ -130,6 +130,33 @@ describe("multiple accounts", () => {
     )
   })
 
+  test("prepareSystemHome links the unified login marker only when present (and never for added accounts)", async () => {
+    const core = await import("../src/accounts-core.mjs")
+    const { lstat, readlink } = await import("node:fs/promises")
+    const markerTarget = join(root, "gemini", "antigravity-unified-session")
+    const system = core.systemHome()
+    const systemMarker = join(system, ".gemini", "antigravity-unified-session")
+    const added = await core.prepareHome("acct-test0001")
+    const addedMarker = join(added, ".gemini", "antigravity-unified-session")
+
+    // Missing marker: no dangling symlink created.
+    await rm(markerTarget, { force: true })
+    await core.prepareSystemHome()
+    expect(await lstat(systemMarker).catch(() => undefined)).toBeUndefined()
+
+    // Present marker (agy 1.6+ unified OAuth): linked in system-home, not in isolated account HOMEs.
+    await writeFile(markerTarget, "")
+    await core.prepareSystemHome()
+    expect(await readlink(systemMarker)).toBe(markerTarget)
+    await core.prepareHome("acct-test0001")
+    expect(await lstat(addedMarker).catch(() => undefined)).toBeUndefined()
+
+    // Removed marker: stale symlink is cleaned up.
+    await rm(markerTarget, { force: true })
+    await core.prepareSystemHome()
+    expect(await lstat(systemMarker).catch(() => undefined)).toBeUndefined()
+  })
+
   async function makeRunner(selected: string | undefined) {
     const { AgyRunner } = await import("../src/session-manager.ts")
     const { AgyToolGateway } = await import("../src/gateway.ts")
