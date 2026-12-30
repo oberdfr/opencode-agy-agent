@@ -241,7 +241,9 @@ export async function prepareHome(id, options = {}) {
 /**
  * Create (or repair) the lightweight HOME wrapper used for the system account
  * in isolated-config mode (and for `/quota` / `models`). Links `antigravity-cli`
- * directly to the user's real directory and `config` to `managedConfigDir()`.
+ * directly to the user's real directory, `config` to `managedConfigDir()`, and
+ * `antigravity-unified-session` when present so `agy` 1.6+ keeps using the
+ * unified keyring login instead of failing silent auth.
  */
 export async function prepareSystemHome() {
   const home = systemHome()
@@ -251,6 +253,16 @@ export async function prepareSystemHome() {
   await mkdir(configTarget, { recursive: true })
   await ensureLink(join(home, ".gemini", "config"), configTarget, "dir")
   await ensureLink(join(home, ".gemini", "antigravity-cli"), join(real, "antigravity-cli"), "dir")
+  const unifiedLink = join(home, ".gemini", "antigravity-unified-session")
+  const unifiedTarget = join(real, "antigravity-unified-session")
+  if (existsSync(unifiedTarget)) {
+    await ensureLink(unifiedLink, unifiedTarget, "file")
+  } else {
+    const info = await lstat(unifiedLink).catch(() => undefined)
+    if (info?.isSymbolicLink() && (await readlink(unifiedLink).catch(() => undefined)) === unifiedTarget) {
+      await unlink(unifiedLink).catch(() => {})
+    }
+  }
   return home
 }
 
